@@ -618,7 +618,7 @@ bool Flux3Pipeline::generate(
             ncnn::VkMat latents_in_vk, latents_f32_vk;
             // TaylorSeer GPU-resident residual cache state
             const int cache_interval = std::max(1, params.cache_interval);
-            ncnn::VkMat taylor_delta_vk, taylor_tmp_vk, taylor_deriv_vk;
+            ncnn::VkMat taylor_zero_vk, taylor_delta_vk, taylor_tmp_vk, taylor_deriv_vk;
             int last_anchor_step = -1000;
             float last_anchor_sigma = 0.0f;
             bool has_delta = false;
@@ -647,6 +647,15 @@ bool Flux3Pipeline::generate(
                     ncnn::convert_packing(latents, lat_packed, 4, opt_f32);
                 cmd.record_upload(lat_packed, latents_in_vk, opt_dit);
                 cmd.record_upload(lat_packed, latents_f32_vk, opt_f32);
+                if (cache_interval > 1)
+                {
+                    ncnn::Mat zmat(128, seq_img);
+                    zmat.fill(0.0f);
+                    ncnn::Mat z_packed = zmat;
+                    if (lat_ep == 4)
+                        ncnn::convert_packing(zmat, z_packed, 4, opt_f32);
+                    cmd.record_upload(z_packed, taylor_zero_vk, opt_dit);
+                }
                 if (cmd.submit_and_wait() != 0)
                 {
                     err = "failed to upload initial DiT tensors to GPU";
@@ -666,6 +675,53 @@ bool Flux3Pipeline::generate(
                 const float sigma_curr = sigmas[step];
                 const float sigma_next = sigmas[step + 1];
                 const StepModulations& mods = all_mods[step];
+
+                const bool run_full = (cache_interval <= 1) ||
+                                      (step <= 1) ||
+                                      (step == steps - 1) ||
+                                      !has_delta ||
+                                      ((step - last_anchor_step) >= cache_interval);
+
+                if (!run_full)
+                {
+                    auto ts = Clock::now();
+                    ncnn::VkMat velocity_vk;
+                    velocity_vk.create(taylor_zero_vk.w, taylor_zero_vk.h, taylor_zero_vk.elemsize, taylor_zero_vk.elempack, persist_alloc);
+                    if (velocity_vk.empty())
+                    {
+                        err = "OOM allocating TaylorSeer velocity_vk";
+                        return false;
+                    }
+                    ncnn::VkCompute cmd(vkdev);
+                    const float dt_cache = sigma_curr - last_anchor_sigma;
+                    gpu_ops_.record_taylor_predict(
+                        taylor_zero_vk,
+                        taylor_delta_vk,
+                        taylor_deriv_vk,
+                        velocity_vk,
+                        dt_cache,
+                        has_deriv ? 1 : 0,
+                        cmd
+                    );
+                    const float dt = sigma_next - sigma_curr;
+                    gpu_ops_.record_euler_step(latents_f32_vk, velocity_vk, latents_in_vk, dt, cmd);
+                    if (cmd.submit_and_wait() != 0)
+                    {
+                        err = "TaylorSeer full-DiT predict/euler GPU submit failed";
+                        return false;
+                    }
+                    if (do_prof)
+                    {
+                        const double sms = elapsed_ms(ts);
+                        p_single += sms;
+                        std::fprintf(stderr, "  [step %d] dit=CACHE %.0fms\n", step + 1, sms);
+                    }
+                    if (progress_cb)
+                        progress_cb(step + 1, steps);
+                    continue;
+                }
+
+                ++single_ran_count;
 
                 // Stage 1: Early Per-Mode Blocks (all rows use mode 0 in 3-row mod_table)
                 seg_ctx_.seq_txt = 1 << 30;
@@ -764,103 +820,37 @@ bool Flux3Pipeline::generate(
                 seg_ctx_.seq_txt = seq_txt;
                 seg_ctx_.seq_txt_img = seq_txt + seq_img;
 
-                const bool run_single = (cache_interval <= 1) ||
-                                        (step <= 1) ||
-                                        (step == steps - 1) ||
-                                        !has_delta ||
-                                        ((step - last_anchor_step) >= cache_interval);
-
                 ncnn::VkMat out_joint_vk;
                 {
                     auto ts = Clock::now();
-                    if (run_single)
+                    ncnn::Mat joint_mod = build_joint_mod_table(
+                        mods.single_txt,
+                        mods.single_img,
+                        has_cond ? &mods.single_cond : nullptr
+                    );
+                    ncnn::VkCompute cmd(vkdev);
+                    ncnn::Extractor ex = single_blocks_.create_extractor();
+                    bind_allocs(ex);
+                    if (ex.input("in0", h_joint_vk) != 0 ||
+                        ex.input("mod_table", joint_mod) != 0 ||
+                        ex.input("cos", joint_cos_vk) != 0 ||
+                        ex.input("sin", joint_sin_vk) != 0 ||
+                        ex.extract("out0", out_joint_vk, cmd) != 0 ||
+                        cmd.submit_and_wait() != 0)
                     {
-                        ++single_ran_count;
-                        ncnn::Mat joint_mod = build_joint_mod_table(
-                            mods.single_txt,
-                            mods.single_img,
-                            has_cond ? &mods.single_cond : nullptr
-                        );
-                        ncnn::VkCompute cmd(vkdev);
-                        ncnn::Extractor ex = single_blocks_.create_extractor();
-                        bind_allocs(ex);
-                        if (ex.input("in0", h_joint_vk) != 0 ||
-                            ex.input("mod_table", joint_mod) != 0 ||
-                            ex.input("cos", joint_cos_vk) != 0 ||
-                            ex.input("sin", joint_sin_vk) != 0 ||
-                            ex.extract("out0", out_joint_vk, cmd) != 0)
-                        {
-                            err = "single_blocks GPU inference failed";
-                            return false;
-                        }
-                        if (cache_interval > 1 && step < steps - 1)
-                        {
-                            if (taylor_tmp_vk.empty())
-                                taylor_tmp_vk.create(out_joint_vk.w, out_joint_vk.h, out_joint_vk.elemsize, out_joint_vk.elempack, persist_alloc);
-                            if (taylor_deriv_vk.empty())
-                                taylor_deriv_vk.create(out_joint_vk.w, out_joint_vk.h, out_joint_vk.elemsize, out_joint_vk.elempack, persist_alloc);
-                            const float d_sigma = sigma_curr - last_anchor_sigma;
-                            const float inv_dt_damped = (has_delta && std::fabs(d_sigma) > 1e-6f) ? (0.75f / d_sigma) : 0.0f;
-                            gpu_ops_.record_taylor_update(
-                                out_joint_vk,
-                                h_joint_vk,
-                                taylor_delta_vk,
-                                taylor_tmp_vk,
-                                taylor_deriv_vk,
-                                inv_dt_damped,
-                                has_delta ? 1 : 0,
-                                cmd
-                            );
-                        }
-                        if (cmd.submit_and_wait() != 0)
-                        {
-                            err = "single_blocks GPU submit failed";
-                            return false;
-                        }
-                        if (cache_interval > 1 && step < steps - 1)
-                        {
-                            std::swap(taylor_delta_vk, taylor_tmp_vk);
-                            has_deriv = has_delta;
-                            has_delta = true;
-                            last_anchor_step = step;
-                            last_anchor_sigma = sigma_curr;
-                        }
-                    }
-                    else
-                    {
-                        out_joint_vk.create(h_joint_vk.w, h_joint_vk.h, h_joint_vk.elemsize, h_joint_vk.elempack, persist_alloc);
-                        if (out_joint_vk.empty())
-                        {
-                            err = "OOM allocating TaylorSeer out_joint_vk";
-                            return false;
-                        }
-                        ncnn::VkCompute cmd(vkdev);
-                        const float dt_cache = sigma_curr - last_anchor_sigma;
-                        gpu_ops_.record_taylor_predict(
-                            h_joint_vk,
-                            taylor_delta_vk,
-                            taylor_deriv_vk,
-                            out_joint_vk,
-                            dt_cache,
-                            has_deriv ? 1 : 0,
-                            cmd
-                        );
-                        if (cmd.submit_and_wait() != 0)
-                        {
-                            err = "TaylorSeer predict GPU submit failed";
-                            return false;
-                        }
+                        err = "single_blocks GPU inference failed";
+                        return false;
                     }
                     if (do_prof)
                     {
                         const double sms = elapsed_ms(ts);
                         p_single += sms;
-                        std::fprintf(stderr, "  [step %d] single=%s %.0fms\n", step + 1, run_single ? "FULL" : "CACHE", sms);
+                        std::fprintf(stderr, "  [step %d] single=FULL %.0fms\n", step + 1, sms);
                     }
                 }
                 h_joint_vk.release();
 
-                // Stage 3: Zero-PCIe GPU slice + out_head + FP32 Euler update
+                // Stage 3: Zero-PCIe GPU slice + out_head + TaylorSeer velocity update + FP32 Euler update
                 {
                     auto ts = Clock::now();
                     ncnn::VkCompute cmd(vkdev);
@@ -884,12 +874,39 @@ bool Flux3Pipeline::generate(
                         err = "out_head GPU inference failed";
                         return false;
                     }
+                    if (cache_interval > 1 && step < steps - 1)
+                    {
+                        if (taylor_tmp_vk.empty())
+                            taylor_tmp_vk.create(velocity_vk.w, velocity_vk.h, velocity_vk.elemsize, velocity_vk.elempack, persist_alloc);
+                        if (taylor_deriv_vk.empty())
+                            taylor_deriv_vk.create(velocity_vk.w, velocity_vk.h, velocity_vk.elemsize, velocity_vk.elempack, persist_alloc);
+                        const float d_sigma = sigma_curr - last_anchor_sigma;
+                        const float inv_dt_damped = (has_delta && std::fabs(d_sigma) > 1e-6f) ? (0.75f / d_sigma) : 0.0f;
+                        gpu_ops_.record_taylor_update(
+                            velocity_vk,
+                            taylor_zero_vk,
+                            taylor_delta_vk,
+                            taylor_tmp_vk,
+                            taylor_deriv_vk,
+                            inv_dt_damped,
+                            has_delta ? 1 : 0,
+                            cmd
+                        );
+                    }
                     const float dt = sigma_next - sigma_curr;
                     gpu_ops_.record_euler_step(latents_f32_vk, velocity_vk, latents_in_vk, dt, cmd);
                     if (cmd.submit_and_wait() != 0)
                     {
                         err = "out_head/euler GPU submit failed";
                         return false;
+                    }
+                    if (cache_interval > 1 && step < steps - 1)
+                    {
+                        std::swap(taylor_delta_vk, taylor_tmp_vk);
+                        has_deriv = has_delta;
+                        has_delta = true;
+                        last_anchor_step = step;
+                        last_anchor_sigma = sigma_curr;
                     }
                     if (do_prof) p_head += elapsed_ms(ts);
                 }
