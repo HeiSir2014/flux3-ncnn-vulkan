@@ -2593,7 +2593,48 @@ int QuantGemm::forward(const ncnn::Mat& bottom_blob, ncnn::Mat& top_blob, const 
     return 0;
 }
 
+#include <mutex>
+#include <unordered_map>
+
 #if NCNN_VULKAN
+
+static int compile_spirv_cached(const std::string& shader_src, const ncnn::Option& opt, std::vector<uint32_t>& spirv)
+{
+    uint32_t flags = 0;
+    if (opt.use_fp16_packed) flags |= (1u << 0);
+    if (opt.use_fp16_storage) flags |= (1u << 1);
+    if (opt.use_fp16_arithmetic) flags |= (1u << 2);
+    if (opt.use_int8_packed) flags |= (1u << 3);
+    if (opt.use_int8_storage) flags |= (1u << 4);
+    if (opt.use_int8_arithmetic) flags |= (1u << 5);
+    if (opt.use_bf16_packed) flags |= (1u << 6);
+    if (opt.use_bf16_storage) flags |= (1u << 7);
+    if (opt.use_cooperative_matrix) flags |= (1u << 8);
+
+    std::string key;
+    key.reserve(shader_src.size() + 16);
+    key.append(reinterpret_cast<const char*>(&flags), sizeof(flags));
+    key.append(shader_src);
+
+    static std::mutex s_mu;
+    static std::unordered_map<std::string, std::vector<uint32_t>> s_cache;
+    {
+        std::lock_guard<std::mutex> lk(s_mu);
+        auto it = s_cache.find(key);
+        if (it != s_cache.end())
+        {
+            spirv = it->second;
+            return 0;
+        }
+    }
+    int ret = ncnn::compile_spirv_module(shader_src.c_str(), opt, spirv);
+    if (ret == 0 && !spirv.empty())
+    {
+        std::lock_guard<std::mutex> lk(s_mu);
+        s_cache.emplace(std::move(key), spirv);
+    }
+    return ret;
+}
 
 int QuantGemm::create_pipeline(const ncnn::Option& opt)
 {
@@ -2644,7 +2685,7 @@ int QuantGemm::create_pipeline(const ncnn::Option& opt)
             shader_src.insert(pos + std::strlen("#version 450\n"), defs);
         }
         std::vector<uint32_t> spirv;
-        int ret = ncnn::compile_spirv_module(shader_src.c_str(), opt, spirv);
+        int ret = compile_spirv_cached(shader_src, opt, spirv);
         if (ret != 0)
             return ret;
         ncnn::Pipeline* pipe = new ncnn::Pipeline(vkdev);

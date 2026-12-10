@@ -2,6 +2,9 @@
 
 #include <cmath>
 #include <cstdio>
+#include <mutex>
+#include <string>
+#include <unordered_map>
 #include <vector>
 
 #if NCNN_VULKAN
@@ -13,6 +16,40 @@
 namespace flux3 {
 
 #if NCNN_VULKAN
+
+static int compile_flux3_spirv_cached(const char* src, const ncnn::Option& opt, std::vector<uint32_t>& spirv)
+{
+    uint32_t flags = 0;
+    if (opt.use_fp16_packed) flags |= (1u << 0);
+    if (opt.use_fp16_storage) flags |= (1u << 1);
+    if (opt.use_fp16_arithmetic) flags |= (1u << 2);
+    if (opt.use_bf16_packed) flags |= (1u << 3);
+    if (opt.use_bf16_storage) flags |= (1u << 4);
+    if (opt.use_cooperative_matrix) flags |= (1u << 5);
+
+    std::string key;
+    key.append(reinterpret_cast<const char*>(&flags), sizeof(flags));
+    key.append(src);
+
+    static std::mutex s_mu;
+    static std::unordered_map<std::string, std::vector<uint32_t>> s_cache;
+    {
+        std::lock_guard<std::mutex> lk(s_mu);
+        auto it = s_cache.find(key);
+        if (it != s_cache.end())
+        {
+            spirv = it->second;
+            return 0;
+        }
+    }
+    int ret = ncnn::compile_spirv_module(src, opt, spirv);
+    if (ret == 0 && !spirv.empty())
+    {
+        std::lock_guard<std::mutex> lk(s_mu);
+        s_cache.emplace(std::move(key), spirv);
+    }
+    return ret;
+}
 
 static const char* k_flux3_adaln_shader = R"GLSL(
 #version 450
@@ -531,7 +568,7 @@ public:
     {
         if (!opt.use_vulkan_compute || !vkdev) return 0;
         std::vector<uint32_t> spirv;
-        if (ncnn::compile_spirv_module(k_flux3_adaln_shader, opt, spirv) != 0 || spirv.empty())
+        if (compile_flux3_spirv_cached(k_flux3_adaln_shader, opt, spirv) != 0 || spirv.empty())
             return -1;
         pipeline_ = new ncnn::Pipeline(vkdev);
         pipeline_->set_local_size_xyz(256, 1, 1);
@@ -540,7 +577,7 @@ public:
             return -1;
 
         std::vector<uint32_t> spirv4;
-        if (ncnn::compile_spirv_module(k_flux3_adaln_pack4_shader, opt, spirv4) != 0 || spirv4.empty())
+        if (compile_flux3_spirv_cached(k_flux3_adaln_pack4_shader, opt, spirv4) != 0 || spirv4.empty())
             return -1;
         pipeline_pack4_ = new ncnn::Pipeline(vkdev);
         pipeline_pack4_->set_local_size_xyz(256, 1, 1);
@@ -643,7 +680,7 @@ public:
     {
         if (!opt.use_vulkan_compute || !vkdev) return 0;
         std::vector<uint32_t> spirv;
-        if (ncnn::compile_spirv_module(k_flux3_gate_add_shader, opt, spirv) != 0 || spirv.empty())
+        if (compile_flux3_spirv_cached(k_flux3_gate_add_shader, opt, spirv) != 0 || spirv.empty())
             return -1;
         pipeline_ = new ncnn::Pipeline(vkdev);
         pipeline_->set_local_size_xyz(256, 1, 1);
@@ -652,7 +689,7 @@ public:
             return -1;
 
         std::vector<uint32_t> spirv4;
-        if (ncnn::compile_spirv_module(k_flux3_gate_add_pack4_shader, opt, spirv4) != 0 || spirv4.empty())
+        if (compile_flux3_spirv_cached(k_flux3_gate_add_pack4_shader, opt, spirv4) != 0 || spirv4.empty())
             return -1;
         pipeline_pack4_ = new ncnn::Pipeline(vkdev);
         pipeline_pack4_->set_local_size_xyz(256, 1, 1);
@@ -743,7 +780,7 @@ public:
     {
         if (!opt.use_vulkan_compute || !vkdev) return 0;
         std::vector<uint32_t> spirv;
-        if (ncnn::compile_spirv_module(k_flux3_swiglu_shader, opt, spirv) != 0 || spirv.empty())
+        if (compile_flux3_spirv_cached(k_flux3_swiglu_shader, opt, spirv) != 0 || spirv.empty())
             return -1;
         pipeline_ = new ncnn::Pipeline(vkdev);
         pipeline_->set_local_size_xyz(256, 1, 1);
@@ -752,7 +789,7 @@ public:
             return -1;
 
         std::vector<uint32_t> spirv4;
-        if (ncnn::compile_spirv_module(k_flux3_swiglu_pack4_shader, opt, spirv4) != 0 || spirv4.empty())
+        if (compile_flux3_spirv_cached(k_flux3_swiglu_pack4_shader, opt, spirv4) != 0 || spirv4.empty())
             return -1;
         pipeline_pack4_ = new ncnn::Pipeline(vkdev);
         pipeline_pack4_->set_local_size_xyz(256, 1, 1);
@@ -836,7 +873,7 @@ bool Flux3GpuOps::init(const ncnn::VulkanDevice* vkdev, const ncnn::Option& opt)
 
     auto build = [&](const char* src, ncnn::Pipeline*& out_pipe) -> bool {
         std::vector<uint32_t> spirv;
-        if (ncnn::compile_spirv_module(src, opt, spirv) != 0 || spirv.empty())
+        if (compile_flux3_spirv_cached(src, opt, spirv) != 0 || spirv.empty())
             return false;
         ncnn::Pipeline* p = new ncnn::Pipeline(vkdev);
         p->set_local_size_xyz(256, 1, 1);
