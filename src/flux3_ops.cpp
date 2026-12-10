@@ -508,6 +508,130 @@ void main()
 }
 )GLSL";
 
+static const char* k_flux3_taylor_upd_p1_shader = R"GLSL(
+#version 450
+
+layout (binding = 0) readonly buffer out_blob { sfp out_data[]; };
+layout (binding = 1) readonly buffer in_blob { sfp in_data[]; };
+layout (binding = 2) readonly buffer prev_blob { sfp prev_data[]; };
+layout (binding = 3) writeonly buffer cur_blob { sfp cur_data[]; };
+layout (binding = 4) writeonly buffer deriv_blob { sfp deriv_data[]; };
+
+layout (push_constant) uniform parameter
+{
+    int total;
+    float inv_dt;
+    int has_prev;
+} p;
+
+void main()
+{
+    const int i = int(gl_GlobalInvocationID.x);
+    if (i >= p.total)
+        return;
+    float d = float(buffer_ld1(out_data, i)) - float(buffer_ld1(in_data, i));
+    buffer_st1(cur_data, i, afp(d));
+    if (p.has_prev != 0)
+    {
+        float pd = float(buffer_ld1(prev_data, i));
+        buffer_st1(deriv_data, i, afp((d - pd) * p.inv_dt));
+    }
+    else
+    {
+        buffer_st1(deriv_data, i, afp(0.0));
+    }
+}
+)GLSL";
+
+static const char* k_flux3_taylor_upd_p4_shader = R"GLSL(
+#version 450
+
+layout (binding = 0) readonly buffer out_blob { sfpvec4 out_data[]; };
+layout (binding = 1) readonly buffer in_blob { sfpvec4 in_data[]; };
+layout (binding = 2) readonly buffer prev_blob { sfpvec4 prev_data[]; };
+layout (binding = 3) writeonly buffer cur_blob { sfpvec4 cur_data[]; };
+layout (binding = 4) writeonly buffer deriv_blob { sfpvec4 deriv_data[]; };
+
+layout (push_constant) uniform parameter
+{
+    int total;
+    float inv_dt;
+    int has_prev;
+} p;
+
+void main()
+{
+    const int i = int(gl_GlobalInvocationID.x);
+    if (i >= p.total)
+        return;
+    vec4 d = vec4(buffer_ld4(out_data, i)) - vec4(buffer_ld4(in_data, i));
+    buffer_st4(cur_data, i, afpvec4(d));
+    if (p.has_prev != 0)
+    {
+        vec4 pd = vec4(buffer_ld4(prev_data, i));
+        buffer_st4(deriv_data, i, afpvec4((d - pd) * p.inv_dt));
+    }
+    else
+    {
+        buffer_st4(deriv_data, i, afpvec4(0.0));
+    }
+}
+)GLSL";
+
+static const char* k_flux3_taylor_pred_p1_shader = R"GLSL(
+#version 450
+
+layout (binding = 0) readonly buffer in_blob { sfp in_data[]; };
+layout (binding = 1) readonly buffer cur_blob { sfp cur_data[]; };
+layout (binding = 2) readonly buffer deriv_blob { sfp deriv_data[]; };
+layout (binding = 3) writeonly buffer out_blob { sfp out_data[]; };
+
+layout (push_constant) uniform parameter
+{
+    int total;
+    float dt;
+    int has_deriv;
+} p;
+
+void main()
+{
+    const int i = int(gl_GlobalInvocationID.x);
+    if (i >= p.total)
+        return;
+    float y = float(buffer_ld1(in_data, i)) + float(buffer_ld1(cur_data, i));
+    if (p.has_deriv != 0)
+        y += p.dt * float(buffer_ld1(deriv_data, i));
+    buffer_st1(out_data, i, afp(y));
+}
+)GLSL";
+
+static const char* k_flux3_taylor_pred_p4_shader = R"GLSL(
+#version 450
+
+layout (binding = 0) readonly buffer in_blob { sfpvec4 in_data[]; };
+layout (binding = 1) readonly buffer cur_blob { sfpvec4 cur_data[]; };
+layout (binding = 2) readonly buffer deriv_blob { sfpvec4 deriv_data[]; };
+layout (binding = 3) writeonly buffer out_blob { sfpvec4 out_data[]; };
+
+layout (push_constant) uniform parameter
+{
+    int total;
+    float dt;
+    int has_deriv;
+} p;
+
+void main()
+{
+    const int i = int(gl_GlobalInvocationID.x);
+    if (i >= p.total)
+        return;
+    vec4 y = vec4(buffer_ld4(in_data, i)) + vec4(buffer_ld4(cur_data, i));
+    if (p.has_deriv != 0)
+        y += p.dt * vec4(buffer_ld4(deriv_data, i));
+    buffer_st4(out_data, i, afpvec4(y));
+}
+)GLSL";
+
 #endif // NCNN_VULKAN
 
 class Flux3AdaLN : public ncnn::Layer {
@@ -889,7 +1013,11 @@ bool Flux3GpuOps::init(const ncnn::VulkanDevice* vkdev, const ncnn::Option& opt)
 
     if (!build(k_flux3_copy_u4_shader, pipe_copy_u4_) ||
         !build(k_flux3_euler_p1_shader, pipe_euler_p1_) ||
-        !build(k_flux3_euler_p4_shader, pipe_euler_p4_))
+        !build(k_flux3_euler_p4_shader, pipe_euler_p4_) ||
+        !build(k_flux3_taylor_upd_p1_shader, pipe_taylor_upd_p1_) ||
+        !build(k_flux3_taylor_upd_p4_shader, pipe_taylor_upd_p4_) ||
+        !build(k_flux3_taylor_pred_p1_shader, pipe_taylor_pred_p1_) ||
+        !build(k_flux3_taylor_pred_p4_shader, pipe_taylor_pred_p4_))
     {
         destroy();
         return false;
@@ -905,6 +1033,14 @@ void Flux3GpuOps::destroy()
     pipe_euler_p1_ = nullptr;
     delete pipe_euler_p4_;
     pipe_euler_p4_ = nullptr;
+    delete pipe_taylor_upd_p1_;
+    pipe_taylor_upd_p1_ = nullptr;
+    delete pipe_taylor_upd_p4_;
+    pipe_taylor_upd_p4_ = nullptr;
+    delete pipe_taylor_pred_p1_;
+    pipe_taylor_pred_p1_ = nullptr;
+    delete pipe_taylor_pred_p4_;
+    pipe_taylor_pred_p4_ = nullptr;
 }
 
 void Flux3GpuOps::record_copy_rows(
@@ -945,6 +1081,58 @@ void Flux3GpuOps::record_euler_step(
     std::vector<ncnn::vk_constant_type> constants(2);
     constants[0].i = total;
     constants[1].f = dt;
+
+    ncnn::VkMat dispatcher;
+    dispatcher.w = total;
+    dispatcher.h = 1;
+    dispatcher.c = 1;
+    cmd.record_pipeline(pipe, bindings, constants, dispatcher);
+}
+
+void Flux3GpuOps::record_taylor_update(
+    const ncnn::VkMat& out_joint,
+    const ncnn::VkMat& h_joint,
+    const ncnn::VkMat& prev_delta,
+    ncnn::VkMat& cur_delta,
+    ncnn::VkMat& deriv,
+    float inv_dt_damped,
+    int has_prev,
+    ncnn::VkCompute& cmd
+) const
+{
+    const int total = out_joint.w * out_joint.h;
+    const ncnn::Pipeline* pipe = (out_joint.elempack == 4) ? pipe_taylor_upd_p4_ : pipe_taylor_upd_p1_;
+    const ncnn::VkMat& prev_bind = prev_delta.empty() ? out_joint : prev_delta;
+    std::vector<ncnn::VkMat> bindings = { out_joint, h_joint, prev_bind, cur_delta, deriv };
+    std::vector<ncnn::vk_constant_type> constants(3);
+    constants[0].i = total;
+    constants[1].f = inv_dt_damped;
+    constants[2].i = has_prev;
+
+    ncnn::VkMat dispatcher;
+    dispatcher.w = total;
+    dispatcher.h = 1;
+    dispatcher.c = 1;
+    cmd.record_pipeline(pipe, bindings, constants, dispatcher);
+}
+
+void Flux3GpuOps::record_taylor_predict(
+    const ncnn::VkMat& h_joint,
+    const ncnn::VkMat& cur_delta,
+    const ncnn::VkMat& deriv,
+    ncnn::VkMat& out_joint,
+    float dt,
+    int has_deriv,
+    ncnn::VkCompute& cmd
+) const
+{
+    const int total = h_joint.w * h_joint.h;
+    const ncnn::Pipeline* pipe = (h_joint.elempack == 4) ? pipe_taylor_pred_p4_ : pipe_taylor_pred_p1_;
+    std::vector<ncnn::VkMat> bindings = { h_joint, cur_delta, deriv, out_joint };
+    std::vector<ncnn::vk_constant_type> constants(3);
+    constants[0].i = total;
+    constants[1].f = dt;
+    constants[2].i = has_deriv;
 
     ncnn::VkMat dispatcher;
     dispatcher.w = total;

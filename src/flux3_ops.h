@@ -58,10 +58,40 @@ public:
         ncnn::VkCompute& cmd
     ) const;
 
+    /// TaylorSeer anchor update:
+    ///   cur_delta = out_joint - h_joint
+    ///   if has_prev: deriv = damp * (cur_delta - prev_delta) * inv_dt
+    void record_taylor_update(
+        const ncnn::VkMat& out_joint,
+        const ncnn::VkMat& h_joint,
+        const ncnn::VkMat& prev_delta,
+        ncnn::VkMat& cur_delta,
+        ncnn::VkMat& deriv,
+        float inv_dt_damped,
+        int has_prev,
+        ncnn::VkCompute& cmd
+    ) const;
+
+    /// TaylorSeer cached prediction:
+    ///   out_joint = h_joint + cur_delta + (has_deriv ? dt * deriv : 0)
+    void record_taylor_predict(
+        const ncnn::VkMat& h_joint,
+        const ncnn::VkMat& cur_delta,
+        const ncnn::VkMat& deriv,
+        ncnn::VkMat& out_joint,
+        float dt,
+        int has_deriv,
+        ncnn::VkCompute& cmd
+    ) const;
+
 private:
     ncnn::Pipeline* pipe_copy_u4_ = nullptr;
     ncnn::Pipeline* pipe_euler_p1_ = nullptr;
     ncnn::Pipeline* pipe_euler_p4_ = nullptr;
+    ncnn::Pipeline* pipe_taylor_upd_p1_ = nullptr;
+    ncnn::Pipeline* pipe_taylor_upd_p4_ = nullptr;
+    ncnn::Pipeline* pipe_taylor_pred_p1_ = nullptr;
+    ncnn::Pipeline* pipe_taylor_pred_p4_ = nullptr;
 };
 #endif
 

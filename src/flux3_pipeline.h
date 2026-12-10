@@ -30,6 +30,7 @@ struct GenerateParams {
     int width = 0;   // 0 -> default 1024 (T2I) or first ref canvas (Edit)
     int height = 0;
     int steps = 16;
+    int cache_interval = 1; // TaylorSeer single_blocks cache stride: 1=off, 2=fast, 3=ultra
     uint64_t seed = 42;
     std::vector<ncnn::Mat> ref_images; // packed RGB u8, 0..10 images
 };

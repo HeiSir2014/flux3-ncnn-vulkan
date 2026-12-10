@@ -20,6 +20,7 @@ static void print_usage()
         "  -s <WxH>        Output size (e.g. 1024x1024; default 1024x1024 for T2I, ref canvas for Edit)\n"
         "  -l <steps>      Denoising steps (default: 16)\n"
         "  -r <seed>       Random seed (default: 42)\n"
+        "  --cache <mode>  TaylorSeer DiT cache: off(1), fast(2), ultra(3) (default: off)\n"
         "  -g <gpu_id>     Vulkan GPU device index (-1 for CPU, default: 0)\n"
         "  -j <threads>    CPU threads (default: 4)\n"
         "  --low-vram      Unload components between stages for 8 GB GPUs\n"
@@ -57,6 +58,14 @@ int main(int argc, char** argv)
             params.steps = std::atoi(argv[++i]);
         else if (arg == "-r" && i + 1 < argc)
             params.seed = std::strtoull(argv[++i], nullptr, 10);
+        else if (arg == "--cache" && i + 1 < argc)
+        {
+            const std::string cm = argv[++i];
+            if (cm == "off" || cm == "1") params.cache_interval = 1;
+            else if (cm == "fast" || cm == "2") params.cache_interval = 2;
+            else if (cm == "ultra" || cm == "3") params.cache_interval = 3;
+            else params.cache_interval = std::max(1, std::atoi(cm.c_str()));
+        }
         else if (arg == "-g" && i + 1 < argc)
             cfg.gpu_id = std::atoi(argv[++i]);
         else if (arg == "-j" && i + 1 < argc)

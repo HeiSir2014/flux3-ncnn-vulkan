@@ -502,11 +502,19 @@ bool Flux3Pipeline::generate(
                 ex.set_staging_vkallocator(staging_alloc);
             };
 
-            // Upload all static inputs + initial latents ONCE before the 16-step loop
+            // Upload all static inputs + initial latents ONCE before the denoising loop
             ncnn::VkMat prompt_vk, txt_cos_vk, txt_sin_vk;
             ncnn::VkMat img_cos_vk, img_sin_vk, joint_cos_vk, joint_sin_vk;
             ncnn::VkMat cond_vk, cond_cos_vk, cond_sin_vk;
             ncnn::VkMat latents_in_vk, latents_f32_vk;
+            // TaylorSeer GPU-resident residual cache state
+            const int cache_interval = std::max(1, params.cache_interval);
+            ncnn::VkMat taylor_delta_vk, taylor_tmp_vk, taylor_deriv_vk;
+            int last_anchor_step = -1000;
+            float last_anchor_sigma = 0.0f;
+            bool has_delta = false;
+            bool has_deriv = false;
+            int single_ran_count = 0;
 
             {
                 auto ts = Clock::now();
@@ -647,26 +655,92 @@ bool Flux3Pipeline::generate(
                 seg_ctx_.seq_txt = seq_txt;
                 seg_ctx_.seq_txt_img = seq_txt + seq_img;
 
+                const bool run_single = (cache_interval <= 1) ||
+                                        (step <= 1) ||
+                                        (step == steps - 1) ||
+                                        !has_delta ||
+                                        ((step - last_anchor_step) >= cache_interval);
+
                 ncnn::VkMat out_joint_vk;
                 {
                     auto ts = Clock::now();
-                    ncnn::Mat joint_mod = build_joint_mod_table(
-                        mods.single_txt,
-                        mods.single_img,
-                        has_cond ? &mods.single_cond : nullptr
-                    );
-                    ncnn::VkCompute cmd(vkdev);
-                    ncnn::Extractor ex = single_blocks_.create_extractor();
-                    bind_allocs(ex);
-                    if (ex.input("in0", h_joint_vk) != 0 ||
-                        ex.input("mod_table", joint_mod) != 0 ||
-                        ex.input("cos", joint_cos_vk) != 0 ||
-                        ex.input("sin", joint_sin_vk) != 0 ||
-                        ex.extract("out0", out_joint_vk, cmd) != 0 ||
-                        cmd.submit_and_wait() != 0)
+                    if (run_single)
                     {
-                        err = "single_blocks GPU inference failed";
-                        return false;
+                        ++single_ran_count;
+                        ncnn::Mat joint_mod = build_joint_mod_table(
+                            mods.single_txt,
+                            mods.single_img,
+                            has_cond ? &mods.single_cond : nullptr
+                        );
+                        ncnn::VkCompute cmd(vkdev);
+                        ncnn::Extractor ex = single_blocks_.create_extractor();
+                        bind_allocs(ex);
+                        if (ex.input("in0", h_joint_vk) != 0 ||
+                            ex.input("mod_table", joint_mod) != 0 ||
+                            ex.input("cos", joint_cos_vk) != 0 ||
+                            ex.input("sin", joint_sin_vk) != 0 ||
+                            ex.extract("out0", out_joint_vk, cmd) != 0)
+                        {
+                            err = "single_blocks GPU inference failed";
+                            return false;
+                        }
+                        if (cache_interval > 1 && step < steps - 1)
+                        {
+                            if (taylor_tmp_vk.empty())
+                                taylor_tmp_vk.create(out_joint_vk.w, out_joint_vk.h, out_joint_vk.elemsize, out_joint_vk.elempack, blob_alloc);
+                            if (taylor_deriv_vk.empty())
+                                taylor_deriv_vk.create(out_joint_vk.w, out_joint_vk.h, out_joint_vk.elemsize, out_joint_vk.elempack, blob_alloc);
+                            const float d_sigma = sigma_curr - last_anchor_sigma;
+                            const float inv_dt_damped = (has_delta && std::fabs(d_sigma) > 1e-6f) ? (0.75f / d_sigma) : 0.0f;
+                            gpu_ops_.record_taylor_update(
+                                out_joint_vk,
+                                h_joint_vk,
+                                taylor_delta_vk,
+                                taylor_tmp_vk,
+                                taylor_deriv_vk,
+                                inv_dt_damped,
+                                has_delta ? 1 : 0,
+                                cmd
+                            );
+                        }
+                        if (cmd.submit_and_wait() != 0)
+                        {
+                            err = "single_blocks GPU submit failed";
+                            return false;
+                        }
+                        if (cache_interval > 1 && step < steps - 1)
+                        {
+                            std::swap(taylor_delta_vk, taylor_tmp_vk);
+                            has_deriv = has_delta;
+                            has_delta = true;
+                            last_anchor_step = step;
+                            last_anchor_sigma = sigma_curr;
+                        }
+                    }
+                    else
+                    {
+                        out_joint_vk.create(h_joint_vk.w, h_joint_vk.h, h_joint_vk.elemsize, h_joint_vk.elempack, blob_alloc);
+                        if (out_joint_vk.empty())
+                        {
+                            err = "OOM allocating TaylorSeer out_joint_vk";
+                            return false;
+                        }
+                        ncnn::VkCompute cmd(vkdev);
+                        const float dt_cache = sigma_curr - last_anchor_sigma;
+                        gpu_ops_.record_taylor_predict(
+                            h_joint_vk,
+                            taylor_delta_vk,
+                            taylor_deriv_vk,
+                            out_joint_vk,
+                            dt_cache,
+                            has_deriv ? 1 : 0,
+                            cmd
+                        );
+                        if (cmd.submit_and_wait() != 0)
+                        {
+                            err = "TaylorSeer predict GPU submit failed";
+                            return false;
+                        }
                     }
                     if (do_prof) p_single += elapsed_ms(ts);
                 }
@@ -710,7 +784,12 @@ bool Flux3Pipeline::generate(
                     progress_cb(step + 1, steps);
             }
 
-            // Download final FP32 latents ONCE after all 16 steps
+            // Download final FP32 latents ONCE after all steps
+            if (do_prof && cache_interval > 1)
+            {
+                std::fprintf(stderr, "[PROFILE] TaylorSeer cache_interval=%d: ran single_blocks %d/%d steps\n",
+                    cache_interval, single_ran_count, steps);
+            }
             {
                 ncnn::Option opt_dl = opt_f32;
                 opt_dl.use_packing_layout = false;
