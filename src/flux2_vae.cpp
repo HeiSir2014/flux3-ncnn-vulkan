@@ -131,18 +131,118 @@ bool Flux2Vae::encode_to_tokens(
         return false;
     }
 
-    ncnn::Mat in_mat = ncnn::Mat::from_pixels((const unsigned char*)rgb_u8.data, ncnn::Mat::PIXEL_RGB, w, h);
-    const float mean_vals[3] = { 127.5f, 127.5f, 127.5f };
-    const float norm_vals[3] = { 1.0f / 127.5f, 1.0f / 127.5f, 1.0f / 127.5f };
-    in_mat.substract_mean_normalize(mean_vals, norm_vals);
-
     ncnn::Mat latent32;
+    const int tile_px = 512;
+    const int overlap_px = 64;
+    if (w <= tile_px && h <= tile_px)
     {
+        ncnn::Mat in_mat = ncnn::Mat::from_pixels((const unsigned char*)rgb_u8.data, ncnn::Mat::PIXEL_RGB, w, h);
+        const float mean_vals[3] = { 127.5f, 127.5f, 127.5f };
+        const float norm_vals[3] = { 1.0f / 127.5f, 1.0f / 127.5f, 1.0f / 127.5f };
+        in_mat.substract_mean_normalize(mean_vals, norm_vals);
+
         ncnn::Extractor ex = encoder_.create_extractor();
         if (ex.input("in0", in_mat) != 0 || ex.extract("out0", latent32) != 0)
         {
             err = "VAE encoder inference failed";
             return false;
+        }
+    }
+    else
+    {
+        // Tiled VAE encoding (512px tiles, 64px overlap) so 2K/4K pixel-space upscaling
+        // stays strictly inside 12 GB VRAM alongside resident DiT weights.
+        const int lat_w = w / 8;
+        const int lat_h = h / 8;
+        const int overlap_lat = overlap_px / 8;
+        const int stride_px = tile_px - overlap_px;
+
+        latent32.create(lat_w, lat_h, 32);
+        latent32.fill(0.0f);
+        ncnn::Mat weight_acc(lat_w, lat_h);
+        weight_acc.fill(0.0f);
+
+        const unsigned char* src_rgb = (const unsigned char*)rgb_u8.data;
+        const float mean_vals[3] = { 127.5f, 127.5f, 127.5f };
+        const float norm_vals[3] = { 1.0f / 127.5f, 1.0f / 127.5f, 1.0f / 127.5f };
+
+        for (int ty = 0; ty < h; ty += stride_px)
+        {
+            const int y0 = std::min(ty, std::max(0, h - tile_px));
+            const int y1 = std::min(y0 + tile_px, h);
+            const int th = y1 - y0;
+
+            for (int tx = 0; tx < w; tx += stride_px)
+            {
+                const int x0 = std::min(tx, std::max(0, w - tile_px));
+                const int x1 = std::min(x0 + tile_px, w);
+                const int tw = x1 - x0;
+
+                std::vector<unsigned char> tile_rgb((size_t)tw * th * 3);
+                for (int r = 0; r < th; ++r)
+                {
+                    std::memcpy(
+                        tile_rgb.data() + (size_t)r * tw * 3,
+                        src_rgb + ((size_t)(y0 + r) * w + x0) * 3,
+                        (size_t)tw * 3
+                    );
+                }
+
+                ncnn::Mat in_mat = ncnn::Mat::from_pixels(tile_rgb.data(), ncnn::Mat::PIXEL_RGB, tw, th);
+                in_mat.substract_mean_normalize(mean_vals, norm_vals);
+
+                ncnn::Mat tile_lat;
+                {
+                    ncnn::Extractor ex = encoder_.create_extractor();
+                    if (ex.input("in0", in_mat) != 0 || ex.extract("out0", tile_lat) != 0)
+                    {
+                        err = "VAE tiled encoder inference failed";
+                        return false;
+                    }
+                }
+
+                const int ly0 = y0 / 8;
+                const int lx0 = x0 / 8;
+                const int lth = th / 8;
+                const int ltw = tw / 8;
+
+                for (int r = 0; r < lth; ++r)
+                {
+                    float wy = 1.0f;
+                    if (y0 > 0 && r < overlap_lat)
+                        wy = std::min(wy, (float)(r + 1) / (float)(overlap_lat + 1));
+                    if (y1 < h && r >= lth - overlap_lat)
+                        wy = std::min(wy, (float)(lth - r) / (float)(overlap_lat + 1));
+
+                    float* w_row = weight_acc.row(ly0 + r) + lx0;
+                    for (int col = 0; col < ltw; ++col)
+                    {
+                        float wx = 1.0f;
+                        if (x0 > 0 && col < overlap_lat)
+                            wx = std::min(wx, (float)(col + 1) / (float)(overlap_lat + 1));
+                        if (x1 < w && col >= ltw - overlap_lat)
+                            wx = std::min(wx, (float)(ltw - col) / (float)(overlap_lat + 1));
+
+                        const float wt = wy * wx;
+                        w_row[col] += wt;
+                        for (int c = 0; c < 32; ++c)
+                            latent32.channel(c).row(ly0 + r)[lx0 + col] += tile_lat.channel(c).row(r)[col] * wt;
+                    }
+                }
+                if (x1 == w) break;
+            }
+            if (y1 == h) break;
+        }
+
+        for (int r = 0; r < lat_h; ++r)
+        {
+            const float* w_row = weight_acc.row(r);
+            for (int col = 0; col < lat_w; ++col)
+            {
+                const float inv_w = w_row[col] > 0.0f ? (1.0f / w_row[col]) : 1.0f;
+                for (int c = 0; c < 32; ++c)
+                    latent32.channel(c).row(r)[col] *= inv_w;
+            }
         }
     }
 

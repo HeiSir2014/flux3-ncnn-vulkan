@@ -52,95 +52,68 @@ static inline float catmull_rom(float p0, float p1, float p2, float p3, float t)
     );
 }
 
-static ncnn::Mat upsample_latents_bicubic(const ncnn::Mat& src, int sh, int sw, int dh, int dw)
+static ncnn::Mat upsample_rgb_bicubic(const ncnn::Mat& src_rgb, int dw, int dh)
 {
-    // FLUX.3 tokens are 2x2-patchified 32ch VAE latents: channel c occupies [c*4 + {0,1,2,3}] = {TL, TR, BL, BR}.
-    // Must unpatchify to continuous [32, sh*2, sw*2] BEFORE bicubic upsampling, then re-patchify to [128, dh*dw],
-    // otherwise interpolating packed 2x2 sub-pixels directly creates 2x2 checkerboard aliasing!
-    const int sH = sh * 2;
-    const int sW = sw * 2;
-    const int dH = dh * 2;
-    const int dW = dw * 2;
+    // Upsample in RGB pixel space (Decode -> Catmull-Rom RGB -> Tiled VAE Encode) so the
+    // high-res DiT refiner starts from a 100% on-manifold VAE latent with zero 8px/16px weave grid.
+    const int sw = src_rgb.w;
+    const int sh = src_rgb.h;
+    const unsigned char* src = (const unsigned char*)src_rgb.data;
 
-    std::vector<float> s32((size_t)32 * sH * sW);
-    for (int y = 0; y < sh; ++y)
+    ncnn::Mat dst_rgb(dw, dh, (size_t)3u, 3);
+    unsigned char* dst = (unsigned char*)dst_rgb.data;
+
+    const float scale_y = (float)sh / (float)dh;
+    const float scale_x = (float)sw / (float)dw;
+
+    // Precompute horizontal taps & weights
+    std::vector<int> xs_tab((size_t)dw * 4);
+    std::vector<float> tx_tab(dw);
+    for (int x = 0; x < dw; ++x)
     {
-        for (int x = 0; x < sw; ++x)
-        {
-            const float* tok = src.row(y * sw + x);
-            for (int c = 0; c < 32; ++c)
-            {
-                const int b = c * 4;
-                float* ch = s32.data() + (size_t)c * sH * sW;
-                ch[(y * 2 + 0) * sW + (x * 2 + 0)] = tok[b + 0];
-                ch[(y * 2 + 0) * sW + (x * 2 + 1)] = tok[b + 1];
-                ch[(y * 2 + 1) * sW + (x * 2 + 0)] = tok[b + 2];
-                ch[(y * 2 + 1) * sW + (x * 2 + 1)] = tok[b + 3];
-            }
-        }
+        const float fx = (x + 0.5f) * scale_x - 0.5f;
+        const int ix = (int)std::floor(fx);
+        tx_tab[x] = fx - ix;
+        for (int k = 0; k < 4; ++k)
+            xs_tab[(size_t)x * 4 + k] = std::max(0, std::min(sw - 1, ix - 1 + k));
     }
 
-    std::vector<float> d32((size_t)32 * dH * dW);
-    const float scale_y = (float)sH / (float)dH;
-    const float scale_x = (float)sW / (float)dW;
-
-    for (int y = 0; y < dH; ++y)
+    for (int y = 0; y < dh; ++y)
     {
         const float fy = (y + 0.5f) * scale_y - 0.5f;
         const int iy = (int)std::floor(fy);
         const float ty = fy - iy;
         int ys[4];
         for (int k = 0; k < 4; ++k)
-            ys[k] = std::max(0, std::min(sH - 1, iy - 1 + k));
+            ys[k] = std::max(0, std::min(sh - 1, iy - 1 + k));
 
-        for (int x = 0; x < dW; ++x)
+        unsigned char* out_row = dst + (size_t)y * dw * 3;
+        for (int x = 0; x < dw; ++x)
         {
-            const float fx = (x + 0.5f) * scale_x - 0.5f;
-            const int ix = (int)std::floor(fx);
-            const float tx = fx - ix;
-            int xs[4];
-            for (int k = 0; k < 4; ++k)
-                xs[k] = std::max(0, std::min(sW - 1, ix - 1 + k));
-
-            for (int c = 0; c < 32; ++c)
+            const int* xs = xs_tab.data() + (size_t)x * 4;
+            const float tx = tx_tab[x];
+            for (int c = 0; c < 3; ++c)
             {
-                const float* ch = s32.data() + (size_t)c * sH * sW;
                 float col_v[4];
                 for (int ky = 0; ky < 4; ++ky)
                 {
-                    const int rb = ys[ky] * sW;
+                    const unsigned char* rowp = src + (size_t)ys[ky] * sw * 3;
                     col_v[ky] = catmull_rom(
-                        ch[rb + xs[0]],
-                        ch[rb + xs[1]],
-                        ch[rb + xs[2]],
-                        ch[rb + xs[3]],
+                        (float)rowp[xs[0] * 3 + c],
+                        (float)rowp[xs[1] * 3 + c],
+                        (float)rowp[xs[2] * 3 + c],
+                        (float)rowp[xs[3] * 3 + c],
                         tx
                     );
                 }
-                d32[(size_t)c * dH * dW + (size_t)y * dW + x] =
-                    catmull_rom(col_v[0], col_v[1], col_v[2], col_v[3], ty);
+                float v = catmull_rom(col_v[0], col_v[1], col_v[2], col_v[3], ty) + 0.5f;
+                if (v < 0.0f) v = 0.0f;
+                if (v > 255.0f) v = 255.0f;
+                out_row[x * 3 + c] = (unsigned char)v;
             }
         }
     }
-
-    ncnn::Mat dst(128, dh * dw);
-    for (int y = 0; y < dh; ++y)
-    {
-        for (int x = 0; x < dw; ++x)
-        {
-            float* tok = dst.row(y * dw + x);
-            for (int c = 0; c < 32; ++c)
-            {
-                const int b = c * 4;
-                const float* ch = d32.data() + (size_t)c * dH * dW;
-                tok[b + 0] = ch[(y * 2 + 0) * dW + (x * 2 + 0)];
-                tok[b + 1] = ch[(y * 2 + 0) * dW + (x * 2 + 1)];
-                tok[b + 2] = ch[(y * 2 + 1) * dW + (x * 2 + 0)];
-                tok[b + 3] = ch[(y * 2 + 1) * dW + (x * 2 + 1)];
-            }
-        }
-    }
-    return dst;
+    return dst_rgb;
 }
 
 static std::vector<int> build_tile_starts(int total, int tile, int min_overlap)
@@ -1108,7 +1081,7 @@ bool Flux3Pipeline::generate(
             ncnn::Mat cur_lat = latents;
             int cur_lh = lh;
             int cur_lw = lw;
-            const std::vector<float> ref_sigmas = { 0.32f, 0.18f, 0.08f, 0.0f };
+            const std::vector<float> ref_sigmas = { 0.38f, 0.22f, 0.09f, 0.0f };
             const int ref_steps = (int)ref_sigmas.size() - 1;
             std::vector<StepModulations> ref_mods;
             time_mod_.compute_all(ref_sigmas, false, ref_mods);
@@ -1117,7 +1090,28 @@ bool Flux3Pipeline::generate(
             {
                 const int lvl_lh = pyramid[lvl].first;
                 const int lvl_lw = pyramid[lvl].second;
-                ncnn::Mat hr_lat = upsample_latents_bicubic(cur_lat, cur_lh, cur_lw, lvl_lh, lvl_lw);
+
+                // Pixel-space latent upsampling (Decode -> Bicubic RGB -> Tiled VAE Encode)
+                // produces a 100% on-manifold VAE latent with zero 8px/16px weave grid.
+                ncnn::Mat cur_rgb;
+                if (!vae_.load_decoder(cfg_.model_dir, cfg_.gpu_id, cfg_.num_threads, err))
+                    return false;
+                if (!vae_.decode_from_tokens(cur_lat, cur_lh, cur_lw, cur_rgb, true, err))
+                    return false;
+                vae_.unload_decoder();
+
+                ncnn::Mat hr_rgb = upsample_rgb_bicubic(cur_rgb, lvl_lw * 16, lvl_lh * 16);
+                cur_rgb.release();
+
+                ncnn::Mat hr_lat;
+                int enc_lh = 0, enc_lw = 0;
+                if (!vae_.load_encoder(cfg_.model_dir, cfg_.gpu_id, cfg_.num_threads, err))
+                    return false;
+                if (!vae_.encode_to_tokens(hr_rgb, hr_lat, enc_lh, enc_lw, err))
+                    return false;
+                vae_.unload_encoder();
+                hr_rgb.release();
+
                 {
                     std::mt19937_64 rng(params.seed ^ (0x9e3779b97f4a7c15ULL + (uint64_t)lvl * 1337ULL));
                     std::normal_distribution<float> dist(0.0f, 1.0f);
@@ -1129,9 +1123,10 @@ bool Flux3Pipeline::generate(
                         p[i] = keep * p[i] + s0 * dist(rng);
                 }
 
-                // Tile latent grid into 72x72 tokens (1152x1152px, divisible by 4 -> pack4) with smooth cosine overlap
-                const int tile_h = std::min(lvl_lh, 72);
-                const int tile_w = std::min(lvl_lw, 72);
+                // Tile latent grid into 76x76 tokens (1216x1216px, divisible by 4 -> pack4) with smooth cosine overlap:
+                // 2K (128x128) = 2x2 (4 tiles); 4K UHD (240x135) = 4x2 (8 tiles instead of 12 -> -33% 4K DiT time!).
+                const int tile_h = std::min(lvl_lh, 76);
+                const int tile_w = std::min(lvl_lw, 76);
                 const int min_ov = 12;
                 const std::vector<int> y_starts = build_tile_starts(lvl_lh, tile_h, min_ov);
                 const std::vector<int> x_starts = build_tile_starts(lvl_lw, tile_w, min_ov);
