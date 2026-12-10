@@ -115,6 +115,7 @@ void Flux3Pipeline::configure_quant_net(ncnn::Net& net)
     {
         net.opt.use_bf16_packed = true;
         net.opt.use_bf16_storage = true;
+        net.opt.use_cooperative_matrix = true;
     }
 #endif
     net.opt.use_local_pool_allocator = false;

@@ -1,8 +1,10 @@
 #include "time_mod.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <thread>
 
 namespace flux3 {
 
@@ -38,14 +40,45 @@ static void sinusoidal_timestep_embed(float t_scaled, int num_channels, std::vec
 
 static void matvec_bf16(const std::vector<uint16_t>& w, int out_dim, int in_dim, const float* x, float* y)
 {
-    for (int r = 0; r < out_dim; ++r)
+    const unsigned hw = std::thread::hardware_concurrency();
+    const int nthreads = (out_dim >= 1024 && hw > 1) ? (int)std::min<unsigned>(hw, 8u) : 1;
+    auto worker = [&](int r0, int r1) {
+        for (int r = r0; r < r1; ++r)
+        {
+            const uint16_t* row = w.data() + (size_t)r * (size_t)in_dim;
+            float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+            int c = 0;
+            for (; c + 3 < in_dim; c += 4)
+            {
+                acc0 += bf16_to_f32(row[c + 0]) * x[c + 0];
+                acc1 += bf16_to_f32(row[c + 1]) * x[c + 1];
+                acc2 += bf16_to_f32(row[c + 2]) * x[c + 2];
+                acc3 += bf16_to_f32(row[c + 3]) * x[c + 3];
+            }
+            float acc = (acc0 + acc1) + (acc2 + acc3);
+            for (; c < in_dim; ++c)
+                acc += bf16_to_f32(row[c]) * x[c];
+            y[r] = acc;
+        }
+    };
+    if (nthreads <= 1)
     {
-        const uint16_t* row = w.data() + (size_t)r * (size_t)in_dim;
-        float acc = 0.0f;
-        for (int c = 0; c < in_dim; ++c)
-            acc += bf16_to_f32(row[c]) * x[c];
-        y[r] = acc;
+        worker(0, out_dim);
+        return;
     }
+    std::vector<std::thread> pool;
+    pool.reserve(nthreads - 1);
+    const int chunk = (out_dim + nthreads - 1) / nthreads;
+    for (int t = 1; t < nthreads; ++t)
+    {
+        int r0 = t * chunk;
+        int r1 = std::min(r0 + chunk, out_dim);
+        if (r0 < r1)
+            pool.emplace_back(worker, r0, r1);
+    }
+    worker(0, std::min(chunk, out_dim));
+    for (auto& th : pool)
+        th.join();
 }
 
 static void split_stream_mod(const std::vector<float>& raw, int dim, StreamMod& m)
