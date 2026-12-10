@@ -426,6 +426,9 @@ bool Flux3Pipeline::generate(
         const auto t0 = Clock::now();
         if (!load_dit(has_cond, err))
             return false;
+        const double dit_load_ms = elapsed_ms(t0);
+        const bool do_prof = std::getenv("FLUX3_PROFILE") != nullptr;
+        double p_tmod = 0, p_etxt = 0, p_eimg = 0, p_econd = 0, p_prep = 0, p_single = 0, p_head = 0;
 
         const std::vector<float> sigmas = build_flux3_sigmas(steps, 6.93f);
         StepModulations mods;
@@ -440,9 +443,12 @@ bool Flux3Pipeline::generate(
 
             const float sigma_curr = sigmas[step];
             const float sigma_next = sigmas[step + 1];
+            auto ts = Clock::now();
             time_mod_.compute(sigma_curr, sigma_next, has_cond, mods);
+            if (do_prof) p_tmod += elapsed_ms(ts);
 
             // Stage 1: Early Per-Mode Blocks
+            ts = Clock::now();
             ncnn::Mat h_txt;
             {
                 ncnn::Extractor ex = early_txt_.create_extractor();
@@ -458,7 +464,9 @@ bool Flux3Pipeline::generate(
                     return false;
                 }
             }
+            if (do_prof) p_etxt += elapsed_ms(ts);
 
+            ts = Clock::now();
             ncnn::Mat h_img;
             {
                 ncnn::Extractor ex = early_img_.create_extractor();
@@ -474,7 +482,9 @@ bool Flux3Pipeline::generate(
                     return false;
                 }
             }
+            if (do_prof) p_eimg += elapsed_ms(ts);
 
+            ts = Clock::now();
             ncnn::Mat h_cond;
             if (has_cond)
             {
@@ -491,8 +501,10 @@ bool Flux3Pipeline::generate(
                     return false;
                 }
             }
+            if (do_prof) p_econd += elapsed_ms(ts);
 
             // Stage 2: 28 Joint Single-Stream Blocks over [txt | img | (cond)]
+            ts = Clock::now();
             ncnn::Mat h_joint = has_cond
                 ? concat_tokens_seq({ h_txt, h_img, h_cond })
                 : concat_tokens_seq({ h_txt, h_img });
@@ -504,7 +516,9 @@ bool Flux3Pipeline::generate(
                 has_cond ? &mods.single_cond : nullptr, seq_cond,
                 s_shift, s_scale1, s_gate
             );
+            if (do_prof) p_prep += elapsed_ms(ts);
 
+            ts = Clock::now();
             ncnn::Mat out_joint;
             {
                 ncnn::Extractor ex = single_blocks_.create_extractor();
@@ -520,8 +534,10 @@ bool Flux3Pipeline::generate(
                     return false;
                 }
             }
+            if (do_prof) p_single += elapsed_ms(ts);
 
             // Stage 3: Output head on image slice [seq_txt .. seq_txt + seq_img)
+            ts = Clock::now();
             ncnn::Mat img_slice = out_joint.row_range(seq_txt, seq_img);
             ncnn::Mat velocity;
             {
@@ -537,6 +553,7 @@ bool Flux3Pipeline::generate(
             }
 
             euler_step(latents, velocity, sigma_curr, sigma_next);
+            if (do_prof) p_head += elapsed_ms(ts);
 
             if (step == 0 || step + 1 == steps)
             {
@@ -549,6 +566,14 @@ bool Flux3Pipeline::generate(
 
             if (progress_cb)
                 progress_cb(step + 1, steps);
+        }
+
+        if (do_prof)
+        {
+            std::fprintf(stderr,
+                "[PROFILE] dit_load=%.0fms | 16-step compute: time_mod=%.0fms early_txt=%.0fms early_img=%.0fms early_cond=%.0fms prep=%.0fms single=%.0fms head=%.0fms (sum=%.0fms)\n",
+                dit_load_ms, p_tmod, p_etxt, p_eimg, p_econd, p_prep, p_single, p_head,
+                p_tmod + p_etxt + p_eimg + p_econd + p_prep + p_single + p_head);
         }
 
         if (cfg_.low_vram)
