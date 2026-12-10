@@ -873,7 +873,12 @@ bool Flux3Pipeline::generate(
                             return false;
                         }
                     }
-                    if (do_prof) p_single += elapsed_ms(ts);
+                    if (do_prof)
+                    {
+                        const double sms = elapsed_ms(ts);
+                        p_single += sms;
+                        std::fprintf(stderr, "  [step %d] single=%s %.0fms\n", step + 1, run_single ? "FULL" : "CACHE", sms);
+                    }
                 }
                 h_joint_vk.release();
 
@@ -1081,7 +1086,9 @@ bool Flux3Pipeline::generate(
             const auto t_hr = Clock::now();
             ncnn::Mat hr_lat = upsample_latents_bicubic(latents, lh, lw, hr_lh, hr_lw);
 
-            const std::vector<float> ref_sigmas = { 0.28f, 0.13f, 0.0f };
+            // FLUX.3 is a native Flow-Map model (target_timestep=0.0): a single jump from sigma=0.26->0.0
+            // synthesizes crisp 2K/4K micro-detail in half the time of 2-step refinement.
+            const std::vector<float> ref_sigmas = { 0.26f, 0.0f };
             const int ref_steps = (int)ref_sigmas.size() - 1;
             {
                 std::mt19937_64 rng(params.seed ^ 0x9e3779b97f4a7c15ULL);

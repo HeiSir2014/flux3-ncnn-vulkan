@@ -226,8 +226,8 @@ bool Flux2Vae::decode_from_tokens(
     const int out_h = lat_h * 8;
     ncnn::Mat rgb_f32;
 
-    const int tile_lat = 96;    // 768px tile (2.25x fewer tiles at 2K/4K than 512px)
-    const int overlap_lat = 12; // 96px smooth blend overlap
+    const int tile_lat = 64;   // 512px tile (fits cleanly in 12 GB VRAM alongside TE+DiT with zero WDDM spill)
+    const int overlap_lat = 8; // 64px smooth blend overlap
     if (!tiled || (lat_w <= tile_lat && lat_h <= tile_lat))
     {
         if (!run_decoder_raw(latent32, rgb_f32, err))
