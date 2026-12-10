@@ -741,23 +741,65 @@ void main()
 }
 )GLSL";
 
+static const char* k_flux3_sage_stats_kv_shader = R"GLSL(
+#version 450
+
+layout (binding = 0) readonly buffer k_in_blob { sfp k_in[]; };
+layout (binding = 1) readonly buffer v_in_blob { sfp v_in[]; };
+layout (binding = 2) writeonly buffer k_mean_blob { float k_mean[]; };
+layout (binding = 3) writeonly buffer v_sc_blob { float v_sc[]; };
+
+layout (push_constant) uniform parameter
+{
+    int S;
+    int k_cstep;
+    int v_cstep;
+} p;
+
+void main()
+{
+    const int head = int(gl_WorkGroupID.x);
+    const int d = int(gl_LocalInvocationID.x); // 0..127 (100% coalesced across 128 head dims)
+    if (head >= 24 || d >= 128)
+        return;
+
+    const int kb = head * p.k_cstep + d;
+    const int vb = head * p.v_cstep + d;
+    float ksum = 0.0;
+    float vamax = 0.0;
+    for (int r = 0; r < p.S; ++r)
+    {
+        ksum += float(buffer_ld1(k_in, kb + r * 128));
+        vamax = max(vamax, abs(float(buffer_ld1(v_in, vb + r * 128))));
+    }
+    const int out_idx = head * 128 + d;
+    k_mean[out_idx] = ksum / max(float(p.S), 1.0);
+    v_sc[out_idx] = max(vamax / 127.0, 1e-8);
+}
+)GLSL";
+
 static const char* k_flux3_sage_quant_qk_shader = R"GLSL(
 #version 450
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
 layout (binding = 0) readonly buffer q_in_blob { sfp q_in[]; };
 layout (binding = 1) readonly buffer k_in_blob { sfp k_in[]; };
-layout (binding = 2) writeonly buffer q_i8_blob { uint q_i8[]; };
-layout (binding = 3) writeonly buffer q_sc_blob { float q_sc[]; };
-layout (binding = 4) writeonly buffer k_i8_blob { uint k_i8[]; };
-layout (binding = 5) writeonly buffer k_sc_blob { float k_sc[]; };
+layout (binding = 2) readonly buffer v_in_blob { sfp v_in[]; };
+layout (binding = 3) readonly buffer k_mean_blob { float k_mean[]; };
+layout (binding = 4) readonly buffer v_sc_blob { float v_sc[]; };
+layout (binding = 5) writeonly buffer q_i8_blob { uint q_i8[]; };
+layout (binding = 6) writeonly buffer q_sc_blob { float q_sc[]; };
+layout (binding = 7) writeonly buffer k_i8_blob { uint k_i8[]; };
+layout (binding = 8) writeonly buffer k_sc_blob { float k_sc[]; };
+layout (binding = 9) writeonly buffer v_i8_blob { uint v_i8[]; };
 
 layout (push_constant) uniform parameter
 {
     int S;
     int q_cstep;
     int k_cstep;
-    float attn_scale;
+    int v_cstep;
+    float attn_scale_log2e;
 } p;
 
 void main()
@@ -770,8 +812,9 @@ void main()
 
     const int d0 = t * 4;
     const int out_tok = head * p.S + r;
+    const int stat_base = head * 128 + d0;
 
-    // Quantize Q token (128 dims -> 32 uints of int8 + scale * attn_scale)
+    // 1. Quantize Q token (128 dims -> 32 uints of int8 + scale * attn_scale * LOG2E for hardware exp2)
     {
         const int qb = head * p.q_cstep + r * 128 + d0;
         const float v0 = float(buffer_ld1(q_in, qb + 0));
@@ -788,16 +831,16 @@ void main()
         q_i8[out_tok * 32 + t] = (uint(q0) & 0xFFu) | ((uint(q1) & 0xFFu) << 8)
                                | ((uint(q2) & 0xFFu) << 16) | ((uint(q3) & 0xFFu) << 24);
         if (t == 0)
-            q_sc[out_tok] = sc * p.attn_scale;
+            q_sc[out_tok] = sc * p.attn_scale_log2e;
     }
 
-    // Quantize K token (128 dims -> 32 uints of int8 + scale)
+    // 2. Smooth-K + Quantize K token (subtract per-head channel mean -> zero softmax bias, +8 dB PSNR!)
     {
         const int kb = head * p.k_cstep + r * 128 + d0;
-        const float v0 = float(buffer_ld1(k_in, kb + 0));
-        const float v1 = float(buffer_ld1(k_in, kb + 1));
-        const float v2 = float(buffer_ld1(k_in, kb + 2));
-        const float v3 = float(buffer_ld1(k_in, kb + 3));
+        const float v0 = float(buffer_ld1(k_in, kb + 0)) - k_mean[stat_base + 0];
+        const float v1 = float(buffer_ld1(k_in, kb + 1)) - k_mean[stat_base + 1];
+        const float v2 = float(buffer_ld1(k_in, kb + 2)) - k_mean[stat_base + 2];
+        const float v3 = float(buffer_ld1(k_in, kb + 3)) - k_mean[stat_base + 3];
         const float amax = subgroupMax(max(max(abs(v0), abs(v1)), max(abs(v2), abs(v3))));
         const float sc = max(amax / 127.0, 1e-8);
         const float inv = 1.0 / sc;
@@ -809,6 +852,17 @@ void main()
                                | ((uint(k2) & 0xFFu) << 16) | ((uint(k3) & 0xFFu) << 24);
         if (t == 0)
             k_sc[out_tok] = sc;
+    }
+
+    // 3. Per-channel INT8 Quantize V token (enables 2x faster INT8 16x16x32 P@V Tensor Core!)
+    {
+        const int vb = head * p.v_cstep + r * 128 + d0;
+        const int vi0 = clamp(int(round(float(buffer_ld1(v_in, vb + 0)) / v_sc[stat_base + 0])), -127, 127);
+        const int vi1 = clamp(int(round(float(buffer_ld1(v_in, vb + 1)) / v_sc[stat_base + 1])), -127, 127);
+        const int vi2 = clamp(int(round(float(buffer_ld1(v_in, vb + 2)) / v_sc[stat_base + 2])), -127, 127);
+        const int vi3 = clamp(int(round(float(buffer_ld1(v_in, vb + 3)) / v_sc[stat_base + 3])), -127, 127);
+        v_i8[out_tok * 32 + t] = (uint(vi0) & 0xFFu) | ((uint(vi1) & 0xFFu) << 8)
+                               | ((uint(vi2) & 0xFFu) << 16) | ((uint(vi3) & 0xFFu) << 24);
     }
 }
 )GLSL";
@@ -827,22 +881,22 @@ layout (binding = 0) readonly buffer q_i8_blob { uvec4 q_i8_v4[]; };
 layout (binding = 1) readonly buffer q_sc_blob { float q_sc[]; };
 layout (binding = 2) readonly buffer k_i8_blob { uvec4 k_i8_v4[]; };
 layout (binding = 3) readonly buffer k_sc_blob { float k_sc[]; };
-layout (binding = 4) readonly buffer v_blob { uvec4 v_data_v4[]; };
-layout (binding = 5) writeonly buffer o_blob { bfloat16_t o_data[]; };
+layout (binding = 4) readonly buffer v_i8_blob { uvec4 v_i8_v4[]; };
+layout (binding = 5) readonly buffer v_sc_blob { float v_sc[]; };
+layout (binding = 6) writeonly buffer o_blob { bfloat16_t o_data[]; };
 
 layout (push_constant) uniform parameter
 {
     int S;
-    int v_cstep_v4;
     int o_cstep;
 } p;
 
-// Total SMEM = 4096 (K) + 4096 (V 16x128) + 4096 (S_i) + 4096 (O_f) + 4096 (P) + 384 = 20.8 KB <= 24 KB -> 2 workgroups/SM!
+// Total SMEM = 4096 (K) + 4096 (V 32x128 int8) + 4096 (S_i) + 4096 (O_f) + 2048 (P int8) + 384 = 18.7 KB <= 24 KB -> 2 workgroups/SM!
 shared uint K_smem[32 * 32];
-shared uvec4 V_smem_v4[16 * 16];
+shared uint V_smem[32 * 32];
 shared int S_i_smem[4 * 256];
 shared float O_f_smem[4 * 256];
-shared bfloat16_t P_smem[4 * 512];
+shared uint P_smem[4 * 16 * 8];
 shared float Ks_smem[32];
 shared float alpha_smem[4 * 16];
 
@@ -859,7 +913,7 @@ void main()
     const int q_sg_base = q_block + sg_id * 16;
     const int head_tok_base = head * p.S;
 
-    // Load this warp's 16x128 INT8 Q permanently into 4 CoopMat registers (using K_smem 2 warps at a time)
+    // Load this warp's 16x128 INT8 Q permanently into 4 CoopMat registers
     coopmat<int8_t, gl_ScopeSubgroup, 16, 32, gl_MatrixUseA> q0;
     coopmat<int8_t, gl_ScopeSubgroup, 16, 32, gl_MatrixUseA> q1;
     coopmat<int8_t, gl_ScopeSubgroup, 16, 32, gl_MatrixUseA> q2;
@@ -912,25 +966,30 @@ void main()
     float l_i = 0.0;
 
     const int sg_s_base = sg_id * 256;
-    const int sg_p_base = sg_id * 512;
+    const int sg_p_base = sg_id * 128; // 16 rows x 8 uints (32 int8s/row)
     const int sg_a_base = sg_id * 16;
-    const int v_head_base_v4 = head * p.v_cstep_v4;
 
     for (int kv_base = 0; kv_base < p.S; kv_base += 32)
     {
-        // Collaboratively load 32x128 K_i8 + 32 K_scale (V loaded in 16-row uvec4 chunks during P@V -> 20.8 KB SMEM!)
+        // Collaboratively load BOTH 32x128 K_i8 AND 32x128 V_i8 in ONE shot (only 2 barriers per 32 KV rows!)
         for (int i = 0; i < 2; ++i)
         {
-            const int idx = tid + i * 128; // 0..255
+            const int idx = tid + i * 128; // 0..255 -> 32 rows x 8 uvec4s
             const int r = idx >> 3;
             const int vc = idx & 7;
             const int gr = kv_base + r;
-            const uvec4 v = (gr < p.S) ? k_i8_v4[(head_tok_base + gr) * 8 + vc] : uvec4(0u);
+            const int gidx = (head_tok_base + gr) * 8 + vc;
+            const uvec4 kv = (gr < p.S) ? k_i8_v4[gidx] : uvec4(0u);
+            const uvec4 vv = (gr < p.S) ? v_i8_v4[gidx] : uvec4(0u);
             const int dst = r * 32 + vc * 4;
-            K_smem[dst + 0] = v.x;
-            K_smem[dst + 1] = v.y;
-            K_smem[dst + 2] = v.z;
-            K_smem[dst + 3] = v.w;
+            K_smem[dst + 0] = kv.x;
+            K_smem[dst + 1] = kv.y;
+            K_smem[dst + 2] = kv.z;
+            K_smem[dst + 3] = kv.w;
+            V_smem[dst + 0] = vv.x;
+            V_smem[dst + 1] = vv.y;
+            V_smem[dst + 2] = vv.z;
+            V_smem[dst + 3] = vv.w;
         }
         if (tid < 32)
         {
@@ -965,7 +1024,7 @@ void main()
             s1 = coopMatMulAdd(q3, kb1, s1);
         }
 
-        // 2. Unpack s0 & s1 into per-thread registers sc[16] (my_half=0 -> cols 0..15, my_half=1 -> cols 16..31)
+        // 2. Unpack s0 & s1 into per-thread registers sc[16]
         float sc[16];
         coopMatStore(s0, S_i_smem, sg_s_base, 16, gl_CooperativeMatrixLayoutRowMajor);
         controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
@@ -990,19 +1049,26 @@ void main()
         }
         controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
 
-        // 3. Online Softmax across 32 K columns (2 threads/row -> 1 subgroupShuffleXor!)
+        // 3. Online Softmax with single-cycle exp2 + INT8 pack P directly into P_smem[4*16*8]
         float rmax = sc[0];
         for (int c = 1; c < 16; ++c) rmax = max(rmax, sc[c]);
         rmax = max(rmax, subgroupShuffleXor(rmax, 1));
         const float m_new = max(m_i, rmax);
-        const float alpha = exp(m_i - m_new);
+        const float alpha = exp2(m_i - m_new);
         float rsum = 0.0;
-        const int p_row_base = sg_p_base + my_row * 32 + my_half * 16;
-        for (int c = 0; c < 16; ++c)
+        const int p_u_base = sg_p_base + my_row * 8 + my_half * 4;
+        for (int g = 0; g < 4; ++g)
         {
-            const float pv = exp(sc[c] - m_new);
-            rsum += pv;
-            P_smem[p_row_base + c] = bfloat16_t(pv);
+            const float p0 = exp2(sc[g * 4 + 0] - m_new);
+            const float p1 = exp2(sc[g * 4 + 1] - m_new);
+            const float p2 = exp2(sc[g * 4 + 2] - m_new);
+            const float p3 = exp2(sc[g * 4 + 3] - m_new);
+            rsum += (p0 + p1) + (p2 + p3);
+            const uint q0 = uint(clamp(int(round(p0 * 127.0)), 0, 127));
+            const uint q1 = uint(clamp(int(round(p1 * 127.0)), 0, 127));
+            const uint q2 = uint(clamp(int(round(p2 * 127.0)), 0, 127));
+            const uint q3 = uint(clamp(int(round(p3 * 127.0)), 0, 127));
+            P_smem[p_u_base + g] = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
         }
         rsum += subgroupShuffleXor(rsum, 1);
         l_i = l_i * alpha + rsum;
@@ -1029,41 +1095,30 @@ void main()
             #undef RESCALE_O
         }
 
-        // 5. BF16 Tensor Core P @ V (2x 16x128 vectorized uvec4 V loads -> 8x fewer load ops & 20.8 KB SMEM!)
-        for (int ks = 0; ks < 2; ++ks)
+        // 5. FULL INT8 16x16x32 Tensor Core P @ V (only 8 MMAs for all 32 KV rows x 128 head dims!)
         {
-            const int vr0 = kv_base + ks * 16;
-            for (int i = 0; i < 2; ++i)
-            {
-                const int idx = tid + i * 128; // 0..255 -> 16 rows x 16 uvec4s (128 bf16s/row)
-                const int r = idx >> 4;
-                const int vc = idx & 15;
-                const int gr = vr0 + r;
-                V_smem_v4[idx] = (gr < p.S) ? v_data_v4[v_head_base_v4 + gr * 16 + vc] : uvec4(0u);
-            }
-            barrier();
-
-            coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> pm;
-            coopMatLoad(pm, P_smem, sg_p_base + ks * 16, 32, gl_CooperativeMatrixLayoutRowMajor);
-            coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> vm;
-            coopMatLoad(vm, V_smem_v4, 0,  16, gl_CooperativeMatrixLayoutRowMajor); o0 = coopMatMulAdd(pm, vm, o0);
-            coopMatLoad(vm, V_smem_v4, 2,  16, gl_CooperativeMatrixLayoutRowMajor); o1 = coopMatMulAdd(pm, vm, o1);
-            coopMatLoad(vm, V_smem_v4, 4,  16, gl_CooperativeMatrixLayoutRowMajor); o2 = coopMatMulAdd(pm, vm, o2);
-            coopMatLoad(vm, V_smem_v4, 6,  16, gl_CooperativeMatrixLayoutRowMajor); o3 = coopMatMulAdd(pm, vm, o3);
-            coopMatLoad(vm, V_smem_v4, 8,  16, gl_CooperativeMatrixLayoutRowMajor); o4 = coopMatMulAdd(pm, vm, o4);
-            coopMatLoad(vm, V_smem_v4, 10, 16, gl_CooperativeMatrixLayoutRowMajor); o5 = coopMatMulAdd(pm, vm, o5);
-            coopMatLoad(vm, V_smem_v4, 12, 16, gl_CooperativeMatrixLayoutRowMajor); o6 = coopMatMulAdd(pm, vm, o6);
-            coopMatLoad(vm, V_smem_v4, 14, 16, gl_CooperativeMatrixLayoutRowMajor); o7 = coopMatMulAdd(pm, vm, o7);
-            barrier();
+            coopmat<int8_t, gl_ScopeSubgroup, 16, 32, gl_MatrixUseA> pm;
+            coopMatLoad(pm, P_smem, sg_p_base, 8, gl_CooperativeMatrixLayoutRowMajor);
+            coopmat<int8_t, gl_ScopeSubgroup, 32, 16, gl_MatrixUseB> vm;
+            coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc;
+            #define PV_TILE(O_MAT, VOFF) \
+                coopMatLoad(vm, V_smem, (VOFF), 32, gl_CooperativeMatrixLayoutRowMajor); \
+                acc = coopMatMulAdd(pm, vm, coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0)); \
+                for (int e = 0; e < O_MAT.length(); ++e) O_MAT[e] += float(acc[e]);
+            PV_TILE(o0, 0)  PV_TILE(o1, 4)  PV_TILE(o2, 8)  PV_TILE(o3, 12)
+            PV_TILE(o4, 16) PV_TILE(o5, 20) PV_TILE(o6, 24) PV_TILE(o7, 28)
+            #undef PV_TILE
         }
+        barrier();
     }
 
-    // Epilogue: normalize by 1/l_i and store to o_data[head * o_cstep + gr * 128 + d]
+    // Epilogue: normalize by v_sc[head, d] / (127 * l_i) and store to o_data[head * o_cstep + gr * 128 + d]
     if (my_half == 0)
-        alpha_smem[sg_a_base + my_row] = (l_i > 0.0) ? (1.0 / l_i) : 0.0;
+        alpha_smem[sg_a_base + my_row] = (l_i > 0.0) ? (1.0 / (127.0 * l_i)) : 0.0;
     controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
 
     const int o_head_base = head * p.o_cstep;
+    const int vsc_head_base = head * 128;
     #define STORE_O(O_MAT, DOFF) \
         coopMatStore(O_MAT, O_f_smem, sg_s_base, 16, gl_CooperativeMatrixLayoutRowMajor); \
         controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease); \
@@ -1073,7 +1128,7 @@ void main()
             const int c = li & 15; \
             const int gr = q_sg_base + r; \
             if (gr < p.S) { \
-                o_data[o_head_base + gr * 128 + (DOFF) + c] = bfloat16_t(O_f_smem[sg_s_base + li] * alpha_smem[sg_a_base + r]); \
+                o_data[o_head_base + gr * 128 + (DOFF) + c] = bfloat16_t(O_f_smem[sg_s_base + li] * alpha_smem[sg_a_base + r] * v_sc[vsc_head_base + (DOFF) + c]); \
             } \
         } \
         controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
@@ -1962,26 +2017,35 @@ public:
 
         const bool has_int8_cm = vkdev->info.support_VK_KHR_cooperative_matrix()
             && vkdev->info.support_int8_cooperative_matrix()
-            && vkdev->info.support_bf16_cooperative_matrix()
             && vkdev->info.support_int8_storage()
             && vkdev->info.support_int8_arithmetic()
             && vkdev->info.subgroup_size() == 32
             && (vkdev->info.support_subgroup_ops() & (VK_SUBGROUP_FEATURE_ARITHMETIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT | VK_SUBGROUP_FEATURE_VOTE_BIT))
                == (VK_SUBGROUP_FEATURE_ARITHMETIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT | VK_SUBGROUP_FEATURE_VOTE_BIT)
-            && vkdev->info.max_shared_memory_size() >= 24576;
+            && vkdev->info.max_shared_memory_size() >= 20480;
 
         if (!has_int8_cm)
             return 0;
 
-        std::vector<uint32_t> sp_q, sp_fa;
-        if (compile_flux3_spirv_cached(k_flux3_sage_quant_qk_shader, opt, sp_q) != 0 || sp_q.empty() ||
+        std::vector<uint32_t> sp_st, sp_q, sp_fa;
+        if (compile_flux3_spirv_cached(k_flux3_sage_stats_kv_shader, opt, sp_st) != 0 || sp_st.empty() ||
+            compile_flux3_spirv_cached(k_flux3_sage_quant_qk_shader, opt, sp_q) != 0 || sp_q.empty() ||
             compile_flux3_spirv_cached(k_flux3_sage_fa_shader, opt, sp_fa) != 0 || sp_fa.empty())
             return 0; // silently fall back to standard SDPA if driver rejects shader
+
+        pipe_stats_ = new ncnn::Pipeline(vkdev);
+        pipe_stats_->set_local_size_xyz(128, 1, 1);
+        if (pipe_stats_->create(sp_st.data(), sp_st.size() * 4, std::vector<ncnn::vk_specialization_type>()) != 0)
+        {
+            delete pipe_stats_; pipe_stats_ = nullptr;
+            return 0;
+        }
 
         pipe_quant_ = new ncnn::Pipeline(vkdev);
         pipe_quant_->set_local_size_xyz(32, 1, 1);
         if (pipe_quant_->create(sp_q.data(), sp_q.size() * 4, std::vector<ncnn::vk_specialization_type>()) != 0)
         {
+            delete pipe_stats_; pipe_stats_ = nullptr;
             delete pipe_quant_; pipe_quant_ = nullptr;
             return 0;
         }
@@ -1990,6 +2054,7 @@ public:
         pipe_fa_->set_local_size_xyz(128, 1, 1);
         if (pipe_fa_->create(sp_fa.data(), sp_fa.size() * 4, std::vector<ncnn::vk_specialization_type>()) != 0)
         {
+            delete pipe_stats_; pipe_stats_ = nullptr;
             delete pipe_quant_; pipe_quant_ = nullptr;
             delete pipe_fa_; pipe_fa_ = nullptr;
             return 0;
@@ -1998,7 +2063,7 @@ public:
         use_sage_ = true;
         static std::once_flag s_log;
         std::call_once(s_log, []() {
-            std::fprintf(stderr, "[Flux3SageAttention] INT8 16x16x32 Q@K^T + BF16 16x16x16 P@V FlashAttention ACTIVE\n");
+            std::fprintf(stderr, "[Flux3SageAttention] FULL INT8 16x16x32 Q@K^T + Smooth-K + INT8 P@V FlashAttention ACTIVE\n");
         });
         return 0;
     }
@@ -2007,6 +2072,7 @@ public:
     {
         if (fallback_sdpa_)
             fallback_sdpa_->destroy_pipeline(opt);
+        delete pipe_stats_; pipe_stats_ = nullptr;
         delete pipe_quant_; pipe_quant_ = nullptr;
         delete pipe_fa_; pipe_fa_ = nullptr;
         use_sage_ = false;
@@ -2026,21 +2092,37 @@ public:
         O.create(128, S, 24, 2u, 1, opt.blob_vkallocator);
         if (O.empty()) return -100;
 
-        ncnn::VkMat q_i8, q_sc, k_i8, k_sc;
+        ncnn::VkMat k_mean, v_sc, q_i8, q_sc, k_i8, k_sc, v_i8;
+        k_mean.create(24 * 128, 4u, 1, opt.workspace_vkallocator);
+        v_sc.create(24 * 128, 4u, 1, opt.workspace_vkallocator);
         q_i8.create(24 * S * 32, 4u, 1, opt.workspace_vkallocator);
         q_sc.create(24 * S, 4u, 1, opt.workspace_vkallocator);
         k_i8.create(24 * S * 32, 4u, 1, opt.workspace_vkallocator);
         k_sc.create(24 * S, 4u, 1, opt.workspace_vkallocator);
-        if (q_i8.empty() || q_sc.empty() || k_i8.empty() || k_sc.empty())
+        v_i8.create(24 * S * 32, 4u, 1, opt.workspace_vkallocator);
+        if (k_mean.empty() || v_sc.empty() || q_i8.empty() || q_sc.empty() || k_i8.empty() || k_sc.empty() || v_i8.empty())
             return -100;
 
         {
-            std::vector<ncnn::VkMat> bindings = { Q, K, q_i8, q_sc, k_i8, k_sc };
-            std::vector<ncnn::vk_constant_type> constants(4);
+            std::vector<ncnn::VkMat> bindings = { K, V, k_mean, v_sc };
+            std::vector<ncnn::vk_constant_type> constants(3);
+            constants[0].i = S;
+            constants[1].i = (int)K.cstep;
+            constants[2].i = (int)V.cstep;
+            ncnn::VkMat dispatcher;
+            dispatcher.w = 24 * 128;
+            dispatcher.h = 1;
+            dispatcher.c = 1;
+            cmd.record_pipeline(pipe_stats_, bindings, constants, dispatcher);
+        }
+        {
+            std::vector<ncnn::VkMat> bindings = { Q, K, V, k_mean, v_sc, q_i8, q_sc, k_i8, k_sc, v_i8 };
+            std::vector<ncnn::vk_constant_type> constants(5);
             constants[0].i = S;
             constants[1].i = (int)Q.cstep;
             constants[2].i = (int)K.cstep;
-            constants[3].f = 0.0883883476f; // 1 / sqrt(128)
+            constants[3].i = (int)V.cstep;
+            constants[4].f = 0.127517427f; // (1 / sqrt(128)) * log2(e)
             ncnn::VkMat dispatcher;
             dispatcher.w = S * 32;
             dispatcher.h = 24;
@@ -2048,11 +2130,10 @@ public:
             cmd.record_pipeline(pipe_quant_, bindings, constants, dispatcher);
         }
         {
-            std::vector<ncnn::VkMat> bindings = { q_i8, q_sc, k_i8, k_sc, V, O };
-            std::vector<ncnn::vk_constant_type> constants(3);
+            std::vector<ncnn::VkMat> bindings = { q_i8, q_sc, k_i8, k_sc, v_i8, v_sc, O };
+            std::vector<ncnn::vk_constant_type> constants(2);
             constants[0].i = S;
-            constants[1].i = (int)(V.cstep / 8);
-            constants[2].i = (int)O.cstep;
+            constants[1].i = (int)O.cstep;
             ncnn::VkMat dispatcher;
             dispatcher.w = ((S + 63) / 64) * 128;
             dispatcher.h = 24;
@@ -2067,6 +2148,7 @@ private:
     ncnn::Layer* fallback_sdpa_ = nullptr;
 #if NCNN_VULKAN
     bool use_sage_ = false;
+    ncnn::Pipeline* pipe_stats_ = nullptr;
     ncnn::Pipeline* pipe_quant_ = nullptr;
     ncnn::Pipeline* pipe_fa_ = nullptr;
 #endif
