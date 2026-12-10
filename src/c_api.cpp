@@ -229,7 +229,8 @@ QI_API int32_t qi_engine_generate(
     base_params.prompt = request->prompt;
     base_params.width = request->width;
     base_params.height = request->height;
-    base_params.steps = request->steps > 0 ? request->steps : 16;
+    base_params.steps = request->steps > 0 ? request->steps : 12;
+    base_params.cache_interval = (base_params.steps >= 10) ? 2 : 1;
 
     // Load reference images from file paths
     if (request->ref_images && request->ref_image_count > 0)
