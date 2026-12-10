@@ -1123,6 +1123,11 @@ bool Flux3Pipeline::generate(
             const int tile_seq = tile_h * tile_w;
 
             const float kPi = 3.14159265358979323846f;
+#if NCNN_VULKAN
+            const bool hr_gpu = use_gpu_resident;
+#else
+            const bool hr_gpu = false;
+#endif
             for (int rs = 0; rs < ref_steps; ++rs)
             {
                 if (cancel_requested_.load(std::memory_order_relaxed))
@@ -1131,13 +1136,205 @@ bool Flux3Pipeline::generate(
                     return false;
                 }
                 const StepModulations& rmod = ref_mods[rs];
+                ncnn::Mat etxt_mod = build_single_mode_table(rmod.early_txt);
+                ncnn::Mat eimg_mod = build_single_mode_table(rmod.early_img);
+                ncnn::Mat joint_mod = build_joint_mod_table(rmod.single_txt, rmod.single_img, nullptr);
 
+                ncnn::Mat vel_acc(128, hr_lh * hr_lw);
+                vel_acc.fill(0.0f);
+                std::vector<float> w_acc((size_t)hr_lh * hr_lw, 0.0f);
+
+#if NCNN_VULKAN
+                if (hr_gpu)
+                {
+                    const ncnn::VulkanDevice* vkdev = early_img_.vulkan_device();
+                    ncnn::VkAllocator* persist_alloc = vkdev->acquire_blob_allocator();
+                    ncnn::VkAllocator* scratch_alloc = vkdev->acquire_blob_allocator();
+                    ncnn::VkAllocator* staging_alloc = vkdev->acquire_staging_allocator();
+                    struct HrAllocGuard {
+                        const ncnn::VulkanDevice* dev;
+                        ncnn::VkAllocator* persist;
+                        ncnn::VkAllocator* scratch;
+                        ncnn::VkAllocator* staging;
+                        ~HrAllocGuard() {
+                            dev->reclaim_blob_allocator(persist);
+                            dev->reclaim_blob_allocator(scratch);
+                            dev->reclaim_staging_allocator(staging);
+                        }
+                    } hr_guard{ vkdev, persist_alloc, scratch_alloc, staging_alloc };
+
+                    ncnn::Option opt_dit = early_img_.opt;
+                    opt_dit.blob_vkallocator = persist_alloc;
+                    opt_dit.workspace_vkallocator = persist_alloc;
+                    opt_dit.staging_vkallocator = staging_alloc;
+
+                    ncnn::Option opt_dl = opt_dit;
+                    opt_dl.use_packing_layout = false;
+
+                    auto bind_hr = [&](ncnn::Extractor& ex) {
+                        ex.set_blob_vkallocator(scratch_alloc);
+                        ex.set_workspace_vkallocator(scratch_alloc);
+                        ex.set_staging_vkallocator(staging_alloc);
+                    };
+
+                    // Upload tile RoPE + prompt ONCE and run early_txt ONCE for all tiles
+                    ncnn::VkMat t_img_cos_vk, t_img_sin_vk, t_joint_cos_vk, t_joint_sin_vk;
+                    ncnn::VkMat h_txt_ref_vk;
+                    {
+                        ncnn::VkCompute cmd(vkdev);
+                        cmd.record_upload(tile_img_cos, t_img_cos_vk, opt_dit);
+                        cmd.record_upload(tile_img_sin, t_img_sin_vk, opt_dit);
+                        cmd.record_upload(tile_joint_cos, t_joint_cos_vk, opt_dit);
+                        cmd.record_upload(tile_joint_sin, t_joint_sin_vk, opt_dit);
+                        seg_ctx_.seq_txt = 1 << 30;
+                        seg_ctx_.seq_txt_img = 1 << 30;
+                        ncnn::Extractor ex = early_txt_.create_extractor();
+                        ex.set_blob_vkallocator(persist_alloc);
+                        ex.set_workspace_vkallocator(scratch_alloc);
+                        ex.set_staging_vkallocator(staging_alloc);
+                        if (ex.input("in0", prompt_embeds) != 0 ||
+                            ex.input("mod_table", etxt_mod) != 0 ||
+                            ex.input("cos", txt_cos) != 0 ||
+                            ex.input("sin", txt_sin) != 0 ||
+                            ex.extract("out0", h_txt_ref_vk, cmd) != 0 ||
+                            cmd.submit_and_wait() != 0)
+                        {
+                            err = "HR refine early_txt GPU failed";
+                            return false;
+                        }
+                    }
+
+                    for (size_t yi = 0; yi < y_starts.size(); ++yi)
+                    {
+                        const int y0 = y_starts[yi];
+                        const bool has_top = (yi > 0);
+                        const bool has_bot = (yi + 1 < y_starts.size());
+                        const int ov_top = has_top ? std::max(1, y_starts[yi - 1] + tile_h - y0) : 0;
+                        const int ov_bot = has_bot ? std::max(1, y0 + tile_h - y_starts[yi + 1]) : 0;
+
+                        for (size_t xi = 0; xi < x_starts.size(); ++xi)
+                        {
+                            const int x0 = x_starts[xi];
+                            const bool has_left = (xi > 0);
+                            const bool has_right = (xi + 1 < x_starts.size());
+                            const int ov_left = has_left ? std::max(1, x_starts[xi - 1] + tile_w - x0) : 0;
+                            const int ov_right = has_right ? std::max(1, x0 + tile_w - x_starts[xi + 1]) : 0;
+
+                            ncnn::Mat tile_lat(128, tile_seq);
+                            for (int r = 0; r < tile_h; ++r)
+                                for (int c = 0; c < tile_w; ++c)
+                                    std::memcpy(tile_lat.row(r * tile_w + c), hr_lat.row((y0 + r) * hr_lw + (x0 + c)), 128 * sizeof(float));
+
+                            ncnn::VkMat h_joint_vk;
+                            int txt_h_p = 0, img_h_p = 0;
+                            {
+                                seg_ctx_.seq_txt = 1 << 30;
+                                seg_ctx_.seq_txt_img = 1 << 30;
+                                ncnn::VkCompute cmd(vkdev);
+                                ncnn::VkMat h_img_vk;
+                                ncnn::Extractor ex = early_img_.create_extractor();
+                                bind_hr(ex);
+                                if (ex.input("in0", tile_lat) != 0 ||
+                                    ex.input("mod_table", eimg_mod) != 0 ||
+                                    ex.input("cos", t_img_cos_vk) != 0 ||
+                                    ex.input("sin", t_img_sin_vk) != 0 ||
+                                    ex.extract("out0", h_img_vk, cmd) != 0)
+                                {
+                                    err = "HR refine early_img GPU failed";
+                                    return false;
+                                }
+                                txt_h_p = h_txt_ref_vk.h;
+                                img_h_p = h_img_vk.h;
+                                h_joint_vk.create(h_txt_ref_vk.w, txt_h_p + img_h_p, h_txt_ref_vk.elemsize, h_txt_ref_vk.elempack, persist_alloc);
+                                if (h_joint_vk.empty())
+                                {
+                                    err = "OOM allocating HR h_joint_vk";
+                                    return false;
+                                }
+                                gpu_ops_.record_copy_rows(h_txt_ref_vk, 0, h_joint_vk, 0, txt_h_p, cmd);
+                                gpu_ops_.record_copy_rows(h_img_vk, 0, h_joint_vk, txt_h_p, img_h_p, cmd);
+                                if (cmd.submit_and_wait() != 0)
+                                {
+                                    err = "HR refine early_img+concat submit failed";
+                                    return false;
+                                }
+                            }
+
+                            ncnn::Mat vel_t;
+                            {
+                                seg_ctx_.seq_txt = seq_txt;
+                                seg_ctx_.seq_txt_img = seq_txt + tile_seq;
+                                ncnn::VkCompute cmd(vkdev);
+                                ncnn::VkMat out_joint_vk;
+                                ncnn::Extractor ex_s = single_blocks_.create_extractor();
+                                bind_hr(ex_s);
+                                if (ex_s.input("in0", h_joint_vk) != 0 ||
+                                    ex_s.input("mod_table", joint_mod) != 0 ||
+                                    ex_s.input("cos", t_joint_cos_vk) != 0 ||
+                                    ex_s.input("sin", t_joint_sin_vk) != 0 ||
+                                    ex_s.extract("out0", out_joint_vk, cmd) != 0)
+                                {
+                                    err = "HR refine single_blocks GPU failed";
+                                    return false;
+                                }
+                                ncnn::VkMat img_slice_vk;
+                                img_slice_vk.create(out_joint_vk.w, img_h_p, out_joint_vk.elemsize, out_joint_vk.elempack, persist_alloc);
+                                gpu_ops_.record_copy_rows(out_joint_vk, txt_h_p, img_slice_vk, 0, img_h_p, cmd);
+
+                                ncnn::VkMat vel_vk;
+                                ncnn::Extractor ex_h = out_head_.create_extractor();
+                                bind_hr(ex_h);
+                                if (ex_h.input("in0", img_slice_vk) != 0 ||
+                                    ex_h.input("out_scale1", rmod.out_scale1) != 0 ||
+                                    ex_h.input("out_shift", rmod.out_shift) != 0 ||
+                                    ex_h.extract("out0", vel_vk, cmd) != 0)
+                                {
+                                    err = "HR refine out_head GPU failed";
+                                    return false;
+                                }
+                                cmd.record_download(vel_vk, vel_t, opt_dl);
+                                if (cmd.submit_and_wait() != 0)
+                                {
+                                    err = "HR refine single+head GPU submit failed";
+                                    return false;
+                                }
+                            }
+                            h_joint_vk.release();
+
+                            for (int r = 0; r < tile_h; ++r)
+                            {
+                                float wy = 1.0f;
+                                if (has_top && r < ov_top)
+                                    wy = std::min(wy, 0.5f - 0.5f * std::cos(kPi * (r + 0.5f) / (float)ov_top));
+                                if (has_bot && r >= tile_h - ov_bot)
+                                    wy = std::min(wy, 0.5f - 0.5f * std::cos(kPi * (tile_h - 1 - r + 0.5f) / (float)ov_bot));
+                                for (int c = 0; c < tile_w; ++c)
+                                {
+                                    float wx = 1.0f;
+                                    if (has_left && c < ov_left)
+                                        wx = std::min(wx, 0.5f - 0.5f * std::cos(kPi * (c + 0.5f) / (float)ov_left));
+                                    if (has_right && c >= tile_w - ov_right)
+                                        wx = std::min(wx, 0.5f - 0.5f * std::cos(kPi * (tile_w - 1 - c + 0.5f) / (float)ov_right));
+                                    const float w = std::max(1e-4f, wy * wx);
+                                    const int gidx = (y0 + r) * hr_lw + (x0 + c);
+                                    w_acc[gidx] += w;
+                                    float* dst_v = vel_acc.row(gidx);
+                                    const float* src_v = vel_t.row(r * tile_w + c);
+                                    for (int ch = 0; ch < 128; ++ch)
+                                        dst_v[ch] += w * src_v[ch];
+                                }
+                            }
+                        }
+                    }
+                }
+                else
+#endif
+                {
                 // Compute early_txt ONCE per refine step (shared by all tiles!)
                 seg_ctx_.seq_txt = 1 << 30;
                 seg_ctx_.seq_txt_img = 1 << 30;
                 ncnn::Mat h_txt_ref;
                 {
-                    ncnn::Mat etxt_mod = build_single_mode_table(rmod.early_txt);
                     ncnn::Extractor ex = early_txt_.create_extractor();
                     if (ex.input("in0", prompt_embeds) != 0 ||
                         ex.input("mod_table", etxt_mod) != 0 ||
@@ -1149,13 +1346,6 @@ bool Flux3Pipeline::generate(
                         return false;
                     }
                 }
-
-                ncnn::Mat eimg_mod = build_single_mode_table(rmod.early_img);
-                ncnn::Mat joint_mod = build_joint_mod_table(rmod.single_txt, rmod.single_img, nullptr);
-
-                ncnn::Mat vel_acc(128, hr_lh * hr_lw);
-                vel_acc.fill(0.0f);
-                std::vector<float> w_acc((size_t)hr_lh * hr_lw, 0.0f);
 
                 for (size_t yi = 0; yi < y_starts.size(); ++yi)
                 {
@@ -1249,6 +1439,7 @@ bool Flux3Pipeline::generate(
                             }
                         }
                     }
+                }
                 }
 
                 for (int idx = 0; idx < hr_lh * hr_lw; ++idx)
