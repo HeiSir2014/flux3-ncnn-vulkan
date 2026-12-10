@@ -827,18 +827,19 @@ layout (binding = 0) readonly buffer q_i8_blob { uvec4 q_i8_v4[]; };
 layout (binding = 1) readonly buffer q_sc_blob { float q_sc[]; };
 layout (binding = 2) readonly buffer k_i8_blob { uvec4 k_i8_v4[]; };
 layout (binding = 3) readonly buffer k_sc_blob { float k_sc[]; };
-layout (binding = 4) readonly buffer v_blob { bfloat16_t v_data[]; };
+layout (binding = 4) readonly buffer v_blob { uvec4 v_data_v4[]; };
 layout (binding = 5) writeonly buffer o_blob { bfloat16_t o_data[]; };
 
 layout (push_constant) uniform parameter
 {
     int S;
-    int v_cstep;
+    int v_cstep_v4;
     int o_cstep;
 } p;
 
+// Total SMEM = 4096 (K) + 4096 (V 16x128) + 4096 (S_i) + 4096 (O_f) + 4096 (P) + 384 = 20.8 KB <= 24 KB -> 2 workgroups/SM!
 shared uint K_smem[32 * 32];
-shared bfloat16_t V_smem[32 * 128];
+shared uvec4 V_smem_v4[16 * 16];
 shared int S_i_smem[4 * 256];
 shared float O_f_smem[4 * 256];
 shared bfloat16_t P_smem[4 * 512];
@@ -913,11 +914,11 @@ void main()
     const int sg_s_base = sg_id * 256;
     const int sg_p_base = sg_id * 512;
     const int sg_a_base = sg_id * 16;
-    const int v_head_base = head * p.v_cstep;
+    const int v_head_base_v4 = head * p.v_cstep_v4;
 
     for (int kv_base = 0; kv_base < p.S; kv_base += 32)
     {
-        // Collaboratively load 32x128 K_i8 + 32 K_scale + 32x128 BF16 V
+        // Collaboratively load 32x128 K_i8 + 32 K_scale (V loaded in 16-row uvec4 chunks during P@V -> 20.8 KB SMEM!)
         for (int i = 0; i < 2; ++i)
         {
             const int idx = tid + i * 128; // 0..255
@@ -935,14 +936,6 @@ void main()
         {
             const int gr = kv_base + tid;
             Ks_smem[tid] = (gr < p.S) ? k_sc[head_tok_base + gr] : 0.0;
-        }
-        for (int i = 0; i < 32; ++i)
-        {
-            const int idx = tid + i * 128; // 0..4095 -> 32 rows x 128 bf16s
-            const int r = idx >> 7;
-            const int d = idx & 127;
-            const int gr = kv_base + r;
-            V_smem[idx] = (gr < p.S) ? v_data[v_head_base + gr * 128 + d] : bfloat16_t(0.0);
         }
         barrier();
 
@@ -1036,23 +1029,33 @@ void main()
             #undef RESCALE_O
         }
 
-        // 5. BF16 Tensor Core P @ V (16x32 x 32x128 -> o0..o7 FP32)
+        // 5. BF16 Tensor Core P @ V (2x 16x128 vectorized uvec4 V loads -> 8x fewer load ops & 20.8 KB SMEM!)
         for (int ks = 0; ks < 2; ++ks)
         {
+            const int vr0 = kv_base + ks * 16;
+            for (int i = 0; i < 2; ++i)
+            {
+                const int idx = tid + i * 128; // 0..255 -> 16 rows x 16 uvec4s (128 bf16s/row)
+                const int r = idx >> 4;
+                const int vc = idx & 15;
+                const int gr = vr0 + r;
+                V_smem_v4[idx] = (gr < p.S) ? v_data_v4[v_head_base_v4 + gr * 16 + vc] : uvec4(0u);
+            }
+            barrier();
+
             coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> pm;
             coopMatLoad(pm, P_smem, sg_p_base + ks * 16, 32, gl_CooperativeMatrixLayoutRowMajor);
-            const int v_row_off = (ks * 16) * 128;
             coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> vm;
-            coopMatLoad(vm, V_smem, v_row_off + 0,   128, gl_CooperativeMatrixLayoutRowMajor); o0 = coopMatMulAdd(pm, vm, o0);
-            coopMatLoad(vm, V_smem, v_row_off + 16,  128, gl_CooperativeMatrixLayoutRowMajor); o1 = coopMatMulAdd(pm, vm, o1);
-            coopMatLoad(vm, V_smem, v_row_off + 32,  128, gl_CooperativeMatrixLayoutRowMajor); o2 = coopMatMulAdd(pm, vm, o2);
-            coopMatLoad(vm, V_smem, v_row_off + 48,  128, gl_CooperativeMatrixLayoutRowMajor); o3 = coopMatMulAdd(pm, vm, o3);
-            coopMatLoad(vm, V_smem, v_row_off + 64,  128, gl_CooperativeMatrixLayoutRowMajor); o4 = coopMatMulAdd(pm, vm, o4);
-            coopMatLoad(vm, V_smem, v_row_off + 80,  128, gl_CooperativeMatrixLayoutRowMajor); o5 = coopMatMulAdd(pm, vm, o5);
-            coopMatLoad(vm, V_smem, v_row_off + 96,  128, gl_CooperativeMatrixLayoutRowMajor); o6 = coopMatMulAdd(pm, vm, o6);
-            coopMatLoad(vm, V_smem, v_row_off + 112, 128, gl_CooperativeMatrixLayoutRowMajor); o7 = coopMatMulAdd(pm, vm, o7);
+            coopMatLoad(vm, V_smem_v4, 0,  16, gl_CooperativeMatrixLayoutRowMajor); o0 = coopMatMulAdd(pm, vm, o0);
+            coopMatLoad(vm, V_smem_v4, 2,  16, gl_CooperativeMatrixLayoutRowMajor); o1 = coopMatMulAdd(pm, vm, o1);
+            coopMatLoad(vm, V_smem_v4, 4,  16, gl_CooperativeMatrixLayoutRowMajor); o2 = coopMatMulAdd(pm, vm, o2);
+            coopMatLoad(vm, V_smem_v4, 6,  16, gl_CooperativeMatrixLayoutRowMajor); o3 = coopMatMulAdd(pm, vm, o3);
+            coopMatLoad(vm, V_smem_v4, 8,  16, gl_CooperativeMatrixLayoutRowMajor); o4 = coopMatMulAdd(pm, vm, o4);
+            coopMatLoad(vm, V_smem_v4, 10, 16, gl_CooperativeMatrixLayoutRowMajor); o5 = coopMatMulAdd(pm, vm, o5);
+            coopMatLoad(vm, V_smem_v4, 12, 16, gl_CooperativeMatrixLayoutRowMajor); o6 = coopMatMulAdd(pm, vm, o6);
+            coopMatLoad(vm, V_smem_v4, 14, 16, gl_CooperativeMatrixLayoutRowMajor); o7 = coopMatMulAdd(pm, vm, o7);
+            barrier();
         }
-        barrier();
     }
 
     // Epilogue: normalize by 1/l_i and store to o_data[head * o_cstep + gr * 128 + d]
@@ -2048,7 +2051,7 @@ public:
             std::vector<ncnn::VkMat> bindings = { q_i8, q_sc, k_i8, k_sc, V, O };
             std::vector<ncnn::vk_constant_type> constants(3);
             constants[0].i = S;
-            constants[1].i = (int)V.cstep;
+            constants[1].i = (int)(V.cstep / 8);
             constants[2].i = (int)O.cstep;
             ncnn::VkMat dispatcher;
             dispatcher.w = ((S + 63) / 64) * 128;
