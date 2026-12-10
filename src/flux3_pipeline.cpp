@@ -212,6 +212,10 @@ bool Flux3Pipeline::load_dit(bool need_cond, std::string& err)
             unload_dit();
             return false;
         }
+#if NCNN_VULKAN
+        if (cfg_.gpu_id >= 0)
+            gpu_ops_.init(early_img_.vulkan_device(), early_img_.opt);
+#endif
         dit_base_loaded_ = true;
     }
 
@@ -232,6 +236,9 @@ void Flux3Pipeline::unload_text_encoder()
 
 void Flux3Pipeline::unload_dit()
 {
+#if NCNN_VULKAN
+    gpu_ops_.destroy();
+#endif
     early_txt_.clear();
     early_img_.clear();
     early_cond_.clear();
@@ -441,8 +448,275 @@ bool Flux3Pipeline::generate(
         double p_tmod = 0, p_etxt = 0, p_eimg = 0, p_econd = 0, p_prep = 0, p_single = 0, p_head = 0;
 
         const std::vector<float> sigmas = build_flux3_sigmas(steps, 6.93f);
-        StepModulations mods;
+        std::vector<StepModulations> all_mods;
+        {
+            auto ts = Clock::now();
+            time_mod_.compute_all(sigmas, has_cond, all_mods);
+            if (do_prof) p_tmod += elapsed_ms(ts);
+        }
 
+#if NCNN_VULKAN
+        const bool use_gpu_resident = (cfg_.gpu_id >= 0) && gpu_ops_.is_ready() && early_img_.vulkan_device() != nullptr;
+#else
+        const bool use_gpu_resident = false;
+#endif
+
+#if NCNN_VULKAN
+        if (use_gpu_resident)
+        {
+            const ncnn::VulkanDevice* vkdev = early_img_.vulkan_device();
+            ncnn::VkAllocator* blob_alloc = vkdev->acquire_blob_allocator();
+            ncnn::VkAllocator* staging_alloc = vkdev->acquire_staging_allocator();
+            struct AllocGuard {
+                const ncnn::VulkanDevice* dev;
+                ncnn::VkAllocator* blob;
+                ncnn::VkAllocator* staging;
+                ~AllocGuard() {
+                    dev->reclaim_blob_allocator(blob);
+                    dev->reclaim_staging_allocator(staging);
+                }
+            } alloc_guard{ vkdev, blob_alloc, staging_alloc };
+
+            ncnn::Option opt_dit = early_img_.opt;
+            opt_dit.blob_vkallocator = blob_alloc;
+            opt_dit.workspace_vkallocator = blob_alloc;
+            opt_dit.staging_vkallocator = staging_alloc;
+
+            ncnn::Option opt_f32 = opt_dit;
+            opt_f32.use_bf16_packed = false;
+            opt_f32.use_bf16_storage = false;
+            opt_f32.use_fp16_packed = false;
+            opt_f32.use_fp16_storage = false;
+
+            auto bind_allocs = [&](ncnn::Extractor& ex) {
+                ex.set_blob_vkallocator(blob_alloc);
+                ex.set_workspace_vkallocator(blob_alloc);
+                ex.set_staging_vkallocator(staging_alloc);
+            };
+
+            // Upload all static inputs + initial latents ONCE before the 16-step loop
+            ncnn::VkMat prompt_vk, txt_cos_vk, txt_sin_vk;
+            ncnn::VkMat img_cos_vk, img_sin_vk, joint_cos_vk, joint_sin_vk;
+            ncnn::VkMat cond_vk, cond_cos_vk, cond_sin_vk;
+            ncnn::VkMat latents_in_vk, latents_f32_vk;
+
+            {
+                auto ts = Clock::now();
+                ncnn::VkCompute cmd(vkdev);
+                cmd.record_upload(prompt_embeds, prompt_vk, opt_dit);
+                cmd.record_upload(txt_cos, txt_cos_vk, opt_dit);
+                cmd.record_upload(txt_sin, txt_sin_vk, opt_dit);
+                cmd.record_upload(img_cos, img_cos_vk, opt_dit);
+                cmd.record_upload(img_sin, img_sin_vk, opt_dit);
+                cmd.record_upload(joint_cos, joint_cos_vk, opt_dit);
+                cmd.record_upload(joint_sin, joint_sin_vk, opt_dit);
+                if (has_cond)
+                {
+                    cmd.record_upload(cond_tokens, cond_vk, opt_dit);
+                    cmd.record_upload(cond_cos, cond_cos_vk, opt_dit);
+                    cmd.record_upload(cond_sin, cond_sin_vk, opt_dit);
+                }
+                const int lat_ep = (seq_img % 4 == 0) ? 4 : 1;
+                ncnn::Mat lat_packed = latents;
+                if (lat_ep == 4)
+                    ncnn::convert_packing(latents, lat_packed, 4, opt_f32);
+                cmd.record_upload(lat_packed, latents_in_vk, opt_dit);
+                cmd.record_upload(lat_packed, latents_f32_vk, opt_f32);
+                if (cmd.submit_and_wait() != 0)
+                {
+                    err = "failed to upload initial DiT tensors to GPU";
+                    return false;
+                }
+                if (do_prof) p_prep += elapsed_ms(ts);
+            }
+
+            for (int step = 0; step < steps; ++step)
+            {
+                if (cancel_requested_.load(std::memory_order_relaxed))
+                {
+                    err = "cancelled";
+                    return false;
+                }
+
+                const float sigma_curr = sigmas[step];
+                const float sigma_next = sigmas[step + 1];
+                const StepModulations& mods = all_mods[step];
+
+                // Stage 1: Early Per-Mode Blocks (all rows use mode 0 in 3-row mod_table)
+                seg_ctx_.seq_txt = 1 << 30;
+                seg_ctx_.seq_txt_img = 1 << 30;
+
+                ncnn::VkMat h_txt_vk;
+                {
+                    auto ts = Clock::now();
+                    ncnn::Mat etxt_mod = build_single_mode_table(mods.early_txt);
+                    ncnn::VkCompute cmd(vkdev);
+                    ncnn::Extractor ex = early_txt_.create_extractor();
+                    bind_allocs(ex);
+                    if (ex.input("in0", prompt_vk) != 0 ||
+                        ex.input("mod_table", etxt_mod) != 0 ||
+                        ex.input("cos", txt_cos_vk) != 0 ||
+                        ex.input("sin", txt_sin_vk) != 0 ||
+                        ex.extract("out0", h_txt_vk, cmd) != 0 ||
+                        cmd.submit_and_wait() != 0)
+                    {
+                        err = "early_txt GPU inference failed";
+                        return false;
+                    }
+                    if (do_prof) p_etxt += elapsed_ms(ts);
+                }
+
+                ncnn::VkMat h_img_vk;
+                {
+                    auto ts = Clock::now();
+                    ncnn::Mat eimg_mod = build_single_mode_table(mods.early_img);
+                    ncnn::VkCompute cmd(vkdev);
+                    ncnn::Extractor ex = early_img_.create_extractor();
+                    bind_allocs(ex);
+                    if (ex.input("in0", latents_in_vk) != 0 ||
+                        ex.input("mod_table", eimg_mod) != 0 ||
+                        ex.input("cos", img_cos_vk) != 0 ||
+                        ex.input("sin", img_sin_vk) != 0 ||
+                        ex.extract("out0", h_img_vk, cmd) != 0 ||
+                        cmd.submit_and_wait() != 0)
+                    {
+                        err = "early_img GPU inference failed";
+                        return false;
+                    }
+                    if (do_prof) p_eimg += elapsed_ms(ts);
+                }
+
+                ncnn::VkMat h_cond_vk;
+                if (has_cond)
+                {
+                    auto ts = Clock::now();
+                    ncnn::Mat econd_mod = build_single_mode_table(mods.early_cond);
+                    ncnn::VkCompute cmd(vkdev);
+                    ncnn::Extractor ex = early_cond_.create_extractor();
+                    bind_allocs(ex);
+                    if (ex.input("in0", cond_vk) != 0 ||
+                        ex.input("mod_table", econd_mod) != 0 ||
+                        ex.input("cos", cond_cos_vk) != 0 ||
+                        ex.input("sin", cond_sin_vk) != 0 ||
+                        ex.extract("out0", h_cond_vk, cmd) != 0 ||
+                        cmd.submit_and_wait() != 0)
+                    {
+                        err = "early_cond GPU inference failed";
+                        return false;
+                    }
+                    if (do_prof) p_econd += elapsed_ms(ts);
+                }
+
+                // Stage 2: Zero-PCIe GPU concat + 28 Joint Single-Stream Blocks
+                ncnn::VkMat h_joint_vk;
+                {
+                    auto ts = Clock::now();
+                    ncnn::VkCompute cmd(vkdev);
+                    const int joint_h = h_txt_vk.h + h_img_vk.h + (has_cond ? h_cond_vk.h : 0);
+                    h_joint_vk.create(h_txt_vk.w, joint_h, h_txt_vk.elemsize, h_txt_vk.elempack, blob_alloc);
+                    if (h_joint_vk.empty())
+                    {
+                        err = "OOM allocating h_joint_vk";
+                        return false;
+                    }
+                    gpu_ops_.record_copy_rows(h_txt_vk, 0, h_joint_vk, 0, h_txt_vk.h, cmd);
+                    gpu_ops_.record_copy_rows(h_img_vk, 0, h_joint_vk, h_txt_vk.h, h_img_vk.h, cmd);
+                    if (has_cond)
+                        gpu_ops_.record_copy_rows(h_cond_vk, 0, h_joint_vk, h_txt_vk.h + h_img_vk.h, h_cond_vk.h, cmd);
+                    if (cmd.submit_and_wait() != 0)
+                    {
+                        err = "GPU concat failed";
+                        return false;
+                    }
+                    if (do_prof) p_prep += elapsed_ms(ts);
+                }
+                const int txt_h_packed = h_txt_vk.h;
+                const int img_h_packed = h_img_vk.h;
+                h_txt_vk.release();
+                h_img_vk.release();
+                h_cond_vk.release();
+
+                seg_ctx_.seq_txt = seq_txt;
+                seg_ctx_.seq_txt_img = seq_txt + seq_img;
+
+                ncnn::VkMat out_joint_vk;
+                {
+                    auto ts = Clock::now();
+                    ncnn::Mat joint_mod = build_joint_mod_table(
+                        mods.single_txt,
+                        mods.single_img,
+                        has_cond ? &mods.single_cond : nullptr
+                    );
+                    ncnn::VkCompute cmd(vkdev);
+                    ncnn::Extractor ex = single_blocks_.create_extractor();
+                    bind_allocs(ex);
+                    if (ex.input("in0", h_joint_vk) != 0 ||
+                        ex.input("mod_table", joint_mod) != 0 ||
+                        ex.input("cos", joint_cos_vk) != 0 ||
+                        ex.input("sin", joint_sin_vk) != 0 ||
+                        ex.extract("out0", out_joint_vk, cmd) != 0 ||
+                        cmd.submit_and_wait() != 0)
+                    {
+                        err = "single_blocks GPU inference failed";
+                        return false;
+                    }
+                    if (do_prof) p_single += elapsed_ms(ts);
+                }
+                h_joint_vk.release();
+
+                // Stage 3: Zero-PCIe GPU slice + out_head + FP32 Euler update
+                {
+                    auto ts = Clock::now();
+                    ncnn::VkCompute cmd(vkdev);
+                    ncnn::VkMat img_slice_vk;
+                    img_slice_vk.create(out_joint_vk.w, img_h_packed, out_joint_vk.elemsize, out_joint_vk.elempack, blob_alloc);
+                    if (img_slice_vk.empty())
+                    {
+                        err = "OOM allocating img_slice_vk";
+                        return false;
+                    }
+                    gpu_ops_.record_copy_rows(out_joint_vk, txt_h_packed, img_slice_vk, 0, img_h_packed, cmd);
+
+                    ncnn::VkMat velocity_vk;
+                    ncnn::Extractor ex = out_head_.create_extractor();
+                    bind_allocs(ex);
+                    if (ex.input("in0", img_slice_vk) != 0 ||
+                        ex.input("out_scale1", mods.out_scale1) != 0 ||
+                        ex.input("out_shift", mods.out_shift) != 0 ||
+                        ex.extract("out0", velocity_vk, cmd) != 0)
+                    {
+                        err = "out_head GPU inference failed";
+                        return false;
+                    }
+                    const float dt = sigma_next - sigma_curr;
+                    gpu_ops_.record_euler_step(latents_f32_vk, velocity_vk, latents_in_vk, dt, cmd);
+                    if (cmd.submit_and_wait() != 0)
+                    {
+                        err = "out_head/euler GPU submit failed";
+                        return false;
+                    }
+                    if (do_prof) p_head += elapsed_ms(ts);
+                }
+
+                if (progress_cb)
+                    progress_cb(step + 1, steps);
+            }
+
+            // Download final FP32 latents ONCE after all 16 steps
+            {
+                ncnn::Option opt_dl = opt_f32;
+                opt_dl.use_packing_layout = false;
+                ncnn::VkCompute cmd(vkdev);
+                cmd.record_download(latents_f32_vk, latents, opt_dl);
+                if (cmd.submit_and_wait() != 0)
+                {
+                    err = "failed to download final latents from GPU";
+                    return false;
+                }
+            }
+        }
+        else
+#endif
         for (int step = 0; step < steps; ++step)
         {
             if (cancel_requested_.load(std::memory_order_relaxed))
@@ -453,9 +727,8 @@ bool Flux3Pipeline::generate(
 
             const float sigma_curr = sigmas[step];
             const float sigma_next = sigmas[step + 1];
+            const StepModulations& mods = all_mods[step];
             auto ts = Clock::now();
-            time_mod_.compute(sigma_curr, sigma_next, has_cond, mods);
-            if (do_prof) p_tmod += elapsed_ms(ts);
 
             // Stage 1: Early Per-Mode Blocks (all rows use mode 0 in 3-row mod_table)
             seg_ctx_.seq_txt = 1 << 30;

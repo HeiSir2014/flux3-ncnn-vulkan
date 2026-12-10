@@ -89,6 +89,9 @@ private:
     ncnn::Net out_head_;
     bool dit_base_loaded_ = false;
     bool dit_cond_loaded_ = false;
+#if NCNN_VULKAN
+    Flux3GpuOps gpu_ops_;
+#endif
 
     Flux2Vae vae_;
 };

@@ -113,6 +113,85 @@ void main()
 
     const int row_base = r4 * p.D;
 
+    if (p.D == 3072)
+    {
+        vec4 xv[12];
+        vec4 sum = vec4(0.0);
+        for (int i = 0; i < 12; ++i)
+        {
+            vec4 v = vec4(buffer_ld4(x_data, row_base + tid + i * 256));
+            xv[i] = v;
+            sum += v;
+        }
+        s_buf[tid] = sum;
+        barrier();
+        for (int stride = 128; stride > 0; stride >>= 1)
+        {
+            if (tid < stride)
+                s_buf[tid] += s_buf[tid + stride];
+            barrier();
+        }
+        const vec4 mean = s_buf[0] * (1.0 / 3072.0);
+        barrier();
+
+        vec4 vsum = vec4(0.0);
+        for (int i = 0; i < 12; ++i)
+        {
+            vec4 d = xv[i] - mean;
+            xv[i] = d;
+            vsum += d * d;
+        }
+        s_buf[tid] = vsum;
+        barrier();
+        for (int stride = 128; stride > 0; stride >>= 1)
+        {
+            if (tid < stride)
+                s_buf[tid] += s_buf[tid + stride];
+            barrier();
+        }
+        const vec4 inv_std = inversesqrt(s_buf[0] * (1.0 / 3072.0) + vec4(p.eps));
+
+        const int r0 = r4 * 4;
+        const int m0 = (r0 + 0 < p.seq_txt) ? 0 : ((r0 + 0 < p.seq_txt_img) ? 1 : 2);
+        const int m3 = (r0 + 3 < p.seq_txt) ? 0 : ((r0 + 3 < p.seq_txt_img) ? 1 : 2);
+
+        if (m0 == m3)
+        {
+            const int sh_base = (m0 * 3 + 0) * 3072;
+            const int sc_base = (m0 * 3 + 1) * 3072;
+            for (int i = 0; i < 12; ++i)
+            {
+                const int c = tid + i * 256;
+                float sh = float(buffer_ld1(mod_data, sh_base + c));
+                float sc1 = float(buffer_ld1(mod_data, sc_base + c));
+                buffer_st4(y_data, row_base + c, afpvec4((xv[i] * inv_std) * sc1 + sh));
+            }
+        }
+        else
+        {
+            const int m1 = (r0 + 1 < p.seq_txt) ? 0 : ((r0 + 1 < p.seq_txt_img) ? 1 : 2);
+            const int m2 = (r0 + 2 < p.seq_txt) ? 0 : ((r0 + 2 < p.seq_txt_img) ? 1 : 2);
+            for (int i = 0; i < 12; ++i)
+            {
+                const int c = tid + i * 256;
+                vec4 sh = vec4(
+                    float(buffer_ld1(mod_data, (m0 * 3 + 0) * 3072 + c)),
+                    float(buffer_ld1(mod_data, (m1 * 3 + 0) * 3072 + c)),
+                    float(buffer_ld1(mod_data, (m2 * 3 + 0) * 3072 + c)),
+                    float(buffer_ld1(mod_data, (m3 * 3 + 0) * 3072 + c))
+                );
+                vec4 sc1 = vec4(
+                    float(buffer_ld1(mod_data, (m0 * 3 + 1) * 3072 + c)),
+                    float(buffer_ld1(mod_data, (m1 * 3 + 1) * 3072 + c)),
+                    float(buffer_ld1(mod_data, (m2 * 3 + 1) * 3072 + c)),
+                    float(buffer_ld1(mod_data, (m3 * 3 + 1) * 3072 + c))
+                );
+                buffer_st4(y_data, row_base + c, afpvec4((xv[i] * inv_std) * sc1 + sh));
+            }
+        }
+        return;
+    }
+
     vec4 sum = vec4(0.0);
     for (int c = tid; c < p.D; c += 256)
         sum += vec4(buffer_ld4(x_data, row_base + c));
@@ -319,6 +398,76 @@ void main()
     const vec4 v = vec4(buffer_ld4(val_data, idx));
     const vec4 act = g / (vec4(1.0) + exp(-g));
     buffer_st4(y_data, idx, afpvec4(act * v));
+}
+)GLSL";
+
+static const char* k_flux3_copy_u4_shader = R"GLSL(
+#version 450
+
+layout (binding = 0) readonly buffer src_blob { uvec4 src_data[]; };
+layout (binding = 1) writeonly buffer dst_blob { uvec4 dst_data[]; };
+
+layout (push_constant) uniform parameter
+{
+    int src_off;
+    int dst_off;
+    int count;
+} p;
+
+void main()
+{
+    const int i = int(gl_GlobalInvocationID.x);
+    if (i >= p.count)
+        return;
+    dst_data[p.dst_off + i] = src_data[p.src_off + i];
+}
+)GLSL";
+
+static const char* k_flux3_euler_p1_shader = R"GLSL(
+#version 450
+
+layout (binding = 0) buffer lat_f32_blob { float lat_f32[]; };
+layout (binding = 1) readonly buffer vel_blob { sfp vel_data[]; };
+layout (binding = 2) writeonly buffer lat_in_blob { sfp lat_in[]; };
+
+layout (push_constant) uniform parameter
+{
+    int total;
+    float dt;
+} p;
+
+void main()
+{
+    const int i = int(gl_GlobalInvocationID.x);
+    if (i >= p.total)
+        return;
+    float x = lat_f32[i] + p.dt * float(buffer_ld1(vel_data, i));
+    lat_f32[i] = x;
+    buffer_st1(lat_in, i, afp(x));
+}
+)GLSL";
+
+static const char* k_flux3_euler_p4_shader = R"GLSL(
+#version 450
+
+layout (binding = 0) buffer lat_f32_blob { vec4 lat_f32[]; };
+layout (binding = 1) readonly buffer vel_blob { sfpvec4 vel_data[]; };
+layout (binding = 2) writeonly buffer lat_in_blob { sfpvec4 lat_in[]; };
+
+layout (push_constant) uniform parameter
+{
+    int total;
+    float dt;
+} p;
+
+void main()
+{
+    const int i = int(gl_GlobalInvocationID.x);
+    if (i >= p.total)
+        return;
+    vec4 x = lat_f32[i] + p.dt * vec4(buffer_ld4(vel_data, i));
+    lat_f32[i] = x;
+    buffer_st4(lat_in, i, afpvec4(x));
 }
 )GLSL";
 
@@ -676,5 +825,97 @@ void register_flux3_ops(ncnn::Net& net, const Flux3SegContext* seg_ctx)
         }
     );
 }
+
+#if NCNN_VULKAN
+
+bool Flux3GpuOps::init(const ncnn::VulkanDevice* vkdev, const ncnn::Option& opt)
+{
+    destroy();
+    if (!vkdev || !opt.use_vulkan_compute)
+        return false;
+
+    auto build = [&](const char* src, ncnn::Pipeline*& out_pipe) -> bool {
+        std::vector<uint32_t> spirv;
+        if (ncnn::compile_spirv_module(src, opt, spirv) != 0 || spirv.empty())
+            return false;
+        ncnn::Pipeline* p = new ncnn::Pipeline(vkdev);
+        p->set_local_size_xyz(256, 1, 1);
+        std::vector<ncnn::vk_specialization_type> specs;
+        if (p->create(spirv.data(), spirv.size() * 4, specs) != 0)
+        {
+            delete p;
+            return false;
+        }
+        out_pipe = p;
+        return true;
+    };
+
+    if (!build(k_flux3_copy_u4_shader, pipe_copy_u4_) ||
+        !build(k_flux3_euler_p1_shader, pipe_euler_p1_) ||
+        !build(k_flux3_euler_p4_shader, pipe_euler_p4_))
+    {
+        destroy();
+        return false;
+    }
+    return true;
+}
+
+void Flux3GpuOps::destroy()
+{
+    delete pipe_copy_u4_;
+    pipe_copy_u4_ = nullptr;
+    delete pipe_euler_p1_;
+    pipe_euler_p1_ = nullptr;
+    delete pipe_euler_p4_;
+    pipe_euler_p4_ = nullptr;
+}
+
+void Flux3GpuOps::record_copy_rows(
+    const ncnn::VkMat& src,
+    int src_h_off,
+    ncnn::VkMat& dst,
+    int dst_h_off,
+    int num_h,
+    ncnn::VkCompute& cmd
+) const
+{
+    const int u4_per_h = (int)((size_t)src.w * src.elemsize / 16);
+    const int count = num_h * u4_per_h;
+    std::vector<ncnn::VkMat> bindings = { src, dst };
+    std::vector<ncnn::vk_constant_type> constants(3);
+    constants[0].i = src_h_off * u4_per_h;
+    constants[1].i = dst_h_off * u4_per_h;
+    constants[2].i = count;
+
+    ncnn::VkMat dispatcher;
+    dispatcher.w = count;
+    dispatcher.h = 1;
+    dispatcher.c = 1;
+    cmd.record_pipeline(pipe_copy_u4_, bindings, constants, dispatcher);
+}
+
+void Flux3GpuOps::record_euler_step(
+    ncnn::VkMat& latents_f32,
+    const ncnn::VkMat& velocity,
+    ncnn::VkMat& latents_in,
+    float dt,
+    ncnn::VkCompute& cmd
+) const
+{
+    const int total = velocity.w * velocity.h;
+    const ncnn::Pipeline* pipe = (velocity.elempack == 4) ? pipe_euler_p4_ : pipe_euler_p1_;
+    std::vector<ncnn::VkMat> bindings = { latents_f32, velocity, latents_in };
+    std::vector<ncnn::vk_constant_type> constants(2);
+    constants[0].i = total;
+    constants[1].f = dt;
+
+    ncnn::VkMat dispatcher;
+    dispatcher.w = total;
+    dispatcher.h = 1;
+    dispatcher.c = 1;
+    cmd.record_pipeline(pipe, bindings, constants, dispatcher);
+}
+
+#endif // NCNN_VULKAN
 
 } // namespace flux3

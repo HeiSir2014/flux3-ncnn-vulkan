@@ -81,7 +81,54 @@ static void matvec_bf16(const std::vector<uint16_t>& w, int out_dim, int in_dim,
         th.join();
 }
 
-static void split_stream_mod(const std::vector<float>& raw, int dim, StreamMod& m)
+static void matmat_bf16(
+    const std::vector<uint16_t>& w,
+    int out_dim,
+    int in_dim,
+    int batch,
+    const float* x_batch, // [batch, in_dim]
+    float* y_batch        // [batch, out_dim]
+)
+{
+    const unsigned hw = std::thread::hardware_concurrency();
+    const int nthreads = (out_dim >= 1024 && hw > 1) ? (int)std::min<unsigned>(hw, 8u) : 1;
+    auto worker = [&](int r0, int r1) {
+        std::vector<float> acc(batch);
+        for (int r = r0; r < r1; ++r)
+        {
+            const uint16_t* row = w.data() + (size_t)r * (size_t)in_dim;
+            std::fill(acc.begin(), acc.end(), 0.0f);
+            for (int c = 0; c < in_dim; ++c)
+            {
+                const float wv = bf16_to_f32(row[c]);
+                for (int b = 0; b < batch; ++b)
+                    acc[b] += wv * x_batch[(size_t)b * (size_t)in_dim + c];
+            }
+            for (int b = 0; b < batch; ++b)
+                y_batch[(size_t)b * (size_t)out_dim + r] = acc[b];
+        }
+    };
+    if (nthreads <= 1)
+    {
+        worker(0, out_dim);
+        return;
+    }
+    std::vector<std::thread> pool;
+    pool.reserve(nthreads - 1);
+    const int chunk = (out_dim + nthreads - 1) / nthreads;
+    for (int t = 1; t < nthreads; ++t)
+    {
+        int r0 = t * chunk;
+        int r1 = std::min(r0 + chunk, out_dim);
+        if (r0 < r1)
+            pool.emplace_back(worker, r0, r1);
+    }
+    worker(0, std::min(chunk, out_dim));
+    for (auto& th : pool)
+        th.join();
+}
+
+static void split_stream_mod(const float* raw, int dim, StreamMod& m)
 {
     m.shift.create(dim, 1);
     m.scale1.create(dim, 1);
@@ -95,6 +142,11 @@ static void split_stream_mod(const std::vector<float>& raw, int dim, StreamMod& 
         sc[i] = 1.0f + raw[dim + i];
         gt[i] = raw[2 * dim + i];
     }
+}
+
+static void split_stream_mod(const std::vector<float>& raw, int dim, StreamMod& m)
+{
+    split_stream_mod(raw.data(), dim, m);
 }
 
 bool TimeModulator::load(const std::string& path, std::string& err)
@@ -239,6 +291,124 @@ void TimeModulator::compute(float timestep, float target_timestep, bool has_cond
     {
         osc[i] = 1.0f + out_buf[i];
         osh[i] = out_buf[dim_ + i];
+    }
+}
+
+void TimeModulator::compute_all(const std::vector<float>& sigmas, bool has_cond, std::vector<StepModulations>& out_all) const
+{
+    const int steps = (sigmas.size() > 1) ? (int)(sigmas.size() - 1) : 0;
+    out_all.resize(steps);
+    if (steps == 0)
+        return;
+
+    // 1. Batched timestep_embedder for all `steps` + 1 extra slot for zero_temb (t=0)
+    const int B1 = steps + 1;
+    std::vector<float> t_projs((size_t)B1 * time_ch_);
+    std::vector<float> t_proj_tmp;
+    for (int s = 0; s < steps; ++s)
+    {
+        sinusoidal_timestep_embed(sigmas[s] * 1000.0f, time_ch_, t_proj_tmp);
+        std::memcpy(t_projs.data() + (size_t)s * time_ch_, t_proj_tmp.data(), (size_t)time_ch_ * sizeof(float));
+    }
+    sinusoidal_timestep_embed(0.0f, time_ch_, t_proj_tmp);
+    std::memcpy(t_projs.data() + (size_t)steps * time_ch_, t_proj_tmp.data(), (size_t)time_ch_ * sizeof(float));
+
+    std::vector<float> h1((size_t)B1 * dim_);
+    std::vector<float> temb_all((size_t)B1 * dim_);
+    matmat_bf16(t_lin1_, dim_, time_ch_, B1, t_projs.data(), h1.data());
+    for (float& v : h1) v = silu_f32(v);
+    matmat_bf16(t_lin2_, dim_, dim_, B1, h1.data(), temb_all.data());
+
+    const float* zero_base = temb_all.data() + (size_t)steps * dim_;
+    std::vector<float> img_act((size_t)steps * dim_);
+    std::vector<float> zero_act((size_t)steps * dim_);
+
+    if (flow_map_)
+    {
+        std::vector<float> tgt_projs((size_t)steps * time_ch_);
+        for (int s = 0; s < steps; ++s)
+        {
+            sinusoidal_timestep_embed(sigmas[s + 1] * 1000.0f, time_ch_, t_proj_tmp);
+            std::memcpy(tgt_projs.data() + (size_t)s * time_ch_, t_proj_tmp.data(), (size_t)time_ch_ * sizeof(float));
+        }
+        std::vector<float> tgt_h1((size_t)steps * dim_);
+        std::vector<float> tgt_temb((size_t)steps * dim_);
+        matmat_bf16(tgt_lin1_, dim_, time_ch_, steps, tgt_projs.data(), tgt_h1.data());
+        for (float& v : tgt_h1) v = silu_f32(v);
+        matmat_bf16(tgt_lin2_, dim_, dim_, steps, tgt_h1.data(), tgt_temb.data());
+
+        for (int s = 0; s < steps; ++s)
+        {
+            const float* im = temb_all.data() + (size_t)s * dim_;
+            const float* tg = tgt_temb.data() + (size_t)s * dim_;
+            float* ia = img_act.data() + (size_t)s * dim_;
+            float* za = zero_act.data() + (size_t)s * dim_;
+            for (int i = 0; i < dim_; ++i)
+            {
+                ia[i] = silu_f32(im[i] + tg[i]);
+                za[i] = silu_f32(zero_base[i] + tg[i]);
+            }
+        }
+    }
+    else
+    {
+        for (int s = 0; s < steps; ++s)
+        {
+            const float* im = temb_all.data() + (size_t)s * dim_;
+            float* ia = img_act.data() + (size_t)s * dim_;
+            float* za = zero_act.data() + (size_t)s * dim_;
+            for (int i = 0; i < dim_; ++i)
+            {
+                ia[i] = silu_f32(im[i]);
+                za[i] = silu_f32(zero_base[i]);
+            }
+        }
+    }
+
+    // 2. Single-pass batched projections for all modulation tables
+    std::vector<float> mod_buf((size_t)steps * 3 * dim_);
+
+    matmat_bf16(early_txt_, 3 * dim_, dim_, steps, zero_act.data(), mod_buf.data());
+    for (int s = 0; s < steps; ++s)
+        split_stream_mod(mod_buf.data() + (size_t)s * 3 * dim_, dim_, out_all[s].early_txt);
+
+    matmat_bf16(single_txt_, 3 * dim_, dim_, steps, zero_act.data(), mod_buf.data());
+    for (int s = 0; s < steps; ++s)
+        split_stream_mod(mod_buf.data() + (size_t)s * 3 * dim_, dim_, out_all[s].single_txt);
+
+    matmat_bf16(early_img_, 3 * dim_, dim_, steps, img_act.data(), mod_buf.data());
+    for (int s = 0; s < steps; ++s)
+        split_stream_mod(mod_buf.data() + (size_t)s * 3 * dim_, dim_, out_all[s].early_img);
+
+    matmat_bf16(single_img_, 3 * dim_, dim_, steps, img_act.data(), mod_buf.data());
+    for (int s = 0; s < steps; ++s)
+        split_stream_mod(mod_buf.data() + (size_t)s * 3 * dim_, dim_, out_all[s].single_img);
+
+    if (has_cond)
+    {
+        matmat_bf16(early_cond_, 3 * dim_, dim_, steps, zero_act.data(), mod_buf.data());
+        for (int s = 0; s < steps; ++s)
+            split_stream_mod(mod_buf.data() + (size_t)s * 3 * dim_, dim_, out_all[s].early_cond);
+
+        matmat_bf16(single_cond_, 3 * dim_, dim_, steps, zero_act.data(), mod_buf.data());
+        for (int s = 0; s < steps; ++s)
+            split_stream_mod(mod_buf.data() + (size_t)s * 3 * dim_, dim_, out_all[s].single_cond);
+    }
+
+    std::vector<float> out_buf((size_t)steps * 2 * dim_);
+    matmat_bf16(norm_out_, 2 * dim_, dim_, steps, img_act.data(), out_buf.data());
+    for (int s = 0; s < steps; ++s)
+    {
+        const float* ob = out_buf.data() + (size_t)s * 2 * dim_;
+        out_all[s].out_scale1.create(dim_, 1);
+        out_all[s].out_shift.create(dim_, 1);
+        float* osc = out_all[s].out_scale1;
+        float* osh = out_all[s].out_shift;
+        for (int i = 0; i < dim_; ++i)
+        {
+            osc[i] = 1.0f + ob[i];
+            osh[i] = ob[dim_ + i];
+        }
     }
 }
 

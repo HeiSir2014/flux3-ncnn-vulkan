@@ -35,6 +35,9 @@ public:
     /// `timestep` and `target_timestep` are in [0, 1].
     void compute(float timestep, float target_timestep, bool has_cond, StepModulations& out) const;
 
+    /// Batched computation for all `sigmas.size() - 1` steps in a single weight pass.
+    void compute_all(const std::vector<float>& sigmas, bool has_cond, std::vector<StepModulations>& out_all) const;
+
 private:
     bool loaded_ = false;
     bool flow_map_ = true;
