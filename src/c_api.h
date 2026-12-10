@@ -118,6 +118,7 @@ QI_API int32_t qi_engine_generate(
     qi_generate_result_t* out_result
 );
 
+QI_API void qi_result_free(qi_generate_result_t* result);
 QI_API void qi_generate_result_free(qi_generate_result_t* result);
 
 #ifdef __cplusplus

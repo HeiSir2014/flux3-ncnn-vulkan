@@ -342,7 +342,7 @@ QI_API int32_t qi_engine_generate(
     return 0;
 }
 
-QI_API void qi_generate_result_free(qi_generate_result_t* result)
+QI_API void qi_result_free(qi_generate_result_t* result)
 {
     if (!result) return;
     if (result->error_message) std::free(result->error_message);
@@ -353,6 +353,11 @@ QI_API void qi_generate_result_free(qi_generate_result_t* result)
         std::free(result->images);
     }
     std::memset(result, 0, sizeof(*result));
+}
+
+QI_API void qi_generate_result_free(qi_generate_result_t* result)
+{
+    qi_result_free(result);
 }
 
 } // extern "C"
