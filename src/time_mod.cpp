@@ -90,9 +90,36 @@ static void matmat_bf16(
     float* y_batch        // [batch, out_dim]
 )
 {
+    // Transpose x_batch -> x_t[in_dim, batch] so the inner batch loop is contiguous and vectorizes cleanly.
+    std::vector<float> x_t((size_t)in_dim * (size_t)batch);
+    for (int c = 0; c < in_dim; ++c)
+    {
+        float* dst = x_t.data() + (size_t)c * (size_t)batch;
+        for (int b = 0; b < batch; ++b)
+            dst[b] = x_batch[(size_t)b * (size_t)in_dim + c];
+    }
+
     const unsigned hw = std::thread::hardware_concurrency();
     const int nthreads = (out_dim >= 1024 && hw > 1) ? (int)std::min<unsigned>(hw, 8u) : 1;
     auto worker = [&](int r0, int r1) {
+        if (batch == 16)
+        {
+            for (int r = r0; r < r1; ++r)
+            {
+                const uint16_t* row = w.data() + (size_t)r * (size_t)in_dim;
+                float acc[16] = {};
+                for (int c = 0; c < in_dim; ++c)
+                {
+                    const float wv = bf16_to_f32(row[c]);
+                    const float* xc = x_t.data() + (size_t)c * 16;
+                    for (int b = 0; b < 16; ++b)
+                        acc[b] += wv * xc[b];
+                }
+                for (int b = 0; b < 16; ++b)
+                    y_batch[(size_t)b * (size_t)out_dim + r] = acc[b];
+            }
+            return;
+        }
         std::vector<float> acc(batch);
         for (int r = r0; r < r1; ++r)
         {
@@ -101,8 +128,9 @@ static void matmat_bf16(
             for (int c = 0; c < in_dim; ++c)
             {
                 const float wv = bf16_to_f32(row[c]);
+                const float* xc = x_t.data() + (size_t)c * (size_t)batch;
                 for (int b = 0; b < batch; ++b)
-                    acc[b] += wv * x_batch[(size_t)b * (size_t)in_dim + c];
+                    acc[b] += wv * xc[b];
             }
             for (int b = 0; b < batch; ++b)
                 y_batch[(size_t)b * (size_t)out_dim + r] = acc[b];

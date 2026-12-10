@@ -263,8 +263,11 @@ bool Flux3Pipeline::is_loaded() const
 
 bool Flux3Pipeline::encode_prompt(const std::string& prompt, ncnn::Mat& prompt_embeds, std::string& err)
 {
+    const auto t_load0 = Clock::now();
     if (!load_tokenizer(err) || !load_text_encoder(err))
         return false;
+    const double te_load_ms = elapsed_ms(t_load0);
+    const auto t_comp0 = Clock::now();
 
     // Exact FLUX.3 Qwen3-VL chat template (no system prompt)
     const std::string formatted = "<|im_start|>user\n" + prompt + "<|im_end|>\n<|im_start|>assistant\n";
@@ -317,6 +320,11 @@ bool Flux3Pipeline::encode_prompt(const std::string& prompt, ncnn::Mat& prompt_e
     {
         err = "text_encoder inference failed";
         return false;
+    }
+    if (std::getenv("FLUX3_PROFILE") != nullptr)
+    {
+        std::fprintf(stderr, "[PROFILE] te_load=%.0fms | te_compute=%.0fms (seq=%d)\n",
+            te_load_ms, elapsed_ms(t_comp0), padded_len);
     }
     return true;
 }
