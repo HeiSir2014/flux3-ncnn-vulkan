@@ -1108,7 +1108,7 @@ bool Flux3Pipeline::generate(
             ncnn::Mat cur_lat = latents;
             int cur_lh = lh;
             int cur_lw = lw;
-            const std::vector<float> ref_sigmas = { 0.28f, 0.13f, 0.0f };
+            const std::vector<float> ref_sigmas = { 0.32f, 0.18f, 0.08f, 0.0f };
             const int ref_steps = (int)ref_sigmas.size() - 1;
             std::vector<StepModulations> ref_mods;
             time_mod_.compute_all(ref_sigmas, false, ref_mods);

@@ -102,7 +102,7 @@ static void matmat_bf16(
     const unsigned hw = std::thread::hardware_concurrency();
     const int nthreads = (out_dim >= 1024 && hw > 1) ? (int)std::min<unsigned>(hw, 8u) : 1;
     auto worker = [&](int r0, int r1) {
-        if (batch == 16)
+        if (batch <= 16)
         {
             for (int r = r0; r < r1; ++r)
             {
@@ -111,11 +111,11 @@ static void matmat_bf16(
                 for (int c = 0; c < in_dim; ++c)
                 {
                     const float wv = bf16_to_f32(row[c]);
-                    const float* xc = x_t.data() + (size_t)c * 16;
-                    for (int b = 0; b < 16; ++b)
+                    const float* xc = x_t.data() + (size_t)c * (size_t)batch;
+                    for (int b = 0; b < batch; ++b)
                         acc[b] += wv * xc[b];
                 }
-                for (int b = 0; b < 16; ++b)
+                for (int b = 0; b < batch; ++b)
                     y_batch[(size_t)b * (size_t)out_dim + r] = acc[b];
             }
             return;
