@@ -1,0 +1,584 @@
+#include "flux3_pipeline.h"
+#include "quant_gemm.h"
+#include "rope_4d.h"
+#include "scheduler.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <random>
+
+namespace flux3 {
+
+using Clock = std::chrono::steady_clock;
+
+static double elapsed_ms(Clock::time_point t0)
+{
+    return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+}
+
+static ncnn::Mat concat_tokens_seq(const std::vector<ncnn::Mat>& mats)
+{
+    int total_h = 0;
+    int w = 0;
+    for (const auto& m : mats)
+    {
+        if (m.empty()) continue;
+        w = m.w;
+        total_h += m.h;
+    }
+    ncnn::Mat out(w, total_h);
+    int row = 0;
+    for (const auto& m : mats)
+    {
+        if (m.empty()) continue;
+        std::memcpy(out.row(row), (const float*)m, (size_t)w * (size_t)m.h * sizeof(float));
+        row += m.h;
+    }
+    return out;
+}
+
+static void fill_broadcast_mod(
+    const StreamMod& txt_m, int seq_txt,
+    const StreamMod& img_m, int seq_img,
+    const StreamMod* cond_m, int seq_cond,
+    ncnn::Mat& shift_all,
+    ncnn::Mat& scale1_all,
+    ncnn::Mat& gate_all
+)
+{
+    const int dim = txt_m.shift.w;
+    const int total = seq_txt + seq_img + seq_cond;
+    shift_all.create(dim, total);
+    scale1_all.create(dim, total);
+    gate_all.create(dim, total);
+
+    auto fill_span = [&](int start, int count, const StreamMod& m) {
+        const size_t bytes = (size_t)dim * sizeof(float);
+        for (int r = 0; r < count; ++r)
+        {
+            std::memcpy(shift_all.row(start + r), (const float*)m.shift, bytes);
+            std::memcpy(scale1_all.row(start + r), (const float*)m.scale1, bytes);
+            std::memcpy(gate_all.row(start + r), (const float*)m.gate, bytes);
+        }
+    };
+
+    fill_span(0, seq_txt, txt_m);
+    fill_span(seq_txt, seq_img, img_m);
+    if (cond_m && seq_cond > 0)
+        fill_span(seq_txt + seq_img, seq_cond, *cond_m);
+}
+
+static void debug_mat_stats(const char* name, const ncnn::Mat& m)
+{
+    if (!std::getenv("FLUX3_DEBUG")) return;
+    float mn = 1e30f, mx = -1e30f;
+    double sum = 0.0;
+    size_t nans = 0;
+    const size_t n = m.total();
+    const float* p = m;
+    for (size_t i = 0; i < n; ++i)
+    {
+        float v = p[i];
+        if (!std::isfinite(v)) { ++nans; continue; }
+        if (v < mn) mn = v;
+        if (v > mx) mx = v;
+        sum += v;
+    }
+    std::fprintf(stderr, "  [DEBUG] %-16s dims=%d (%dx%dx%d) min=%.4f max=%.4f mean=%.4f nans=%zu\n",
+        name, m.dims, m.w, m.h, m.c, mn, mx, n > nans ? sum / (double)(n - nans) : 0.0, nans);
+}
+
+Flux3Pipeline::~Flux3Pipeline()
+{
+    unload_all();
+}
+
+void Flux3Pipeline::configure_quant_net(ncnn::Net& net)
+{
+    qwenimage::register_quant_gemm_layer(net);
+    net.opt.num_threads = cfg_.num_threads > 0 ? cfg_.num_threads : 4;
+#if NCNN_VULKAN
+    if (cfg_.gpu_id >= 0)
+    {
+        net.set_vulkan_device(cfg_.gpu_id);
+        net.opt.use_vulkan_compute = true;
+    }
+#endif
+    net.opt.use_fp16_packed = false;
+    net.opt.use_fp16_storage = false;
+    net.opt.use_fp16_arithmetic = false;
+#if NCNN_VULKAN
+    if (cfg_.gpu_id >= 0 && ncnn::get_gpu_info(cfg_.gpu_id).support_bf16_storage())
+    {
+        net.opt.use_bf16_packed = true;
+        net.opt.use_bf16_storage = true;
+    }
+#endif
+    net.opt.use_local_pool_allocator = false;
+}
+
+bool Flux3Pipeline::init(const EngineConfig& cfg, std::string& err)
+{
+    cfg_ = cfg;
+    if (!load_tokenizer(err))
+        return false;
+    if (!vae_.load_bn(cfg_.model_dir + "/vae/vae_bn.bin", err))
+        return false;
+    if (!time_mod_.load(cfg_.model_dir + "/transformer/time_mod.bin", err))
+        return false;
+    return true;
+}
+
+bool Flux3Pipeline::load_tokenizer(std::string& err)
+{
+    if (tokenizer_)
+        return true;
+
+    const std::string vocab_path = cfg_.model_dir + "/tokenizer/vocab.txt";
+    const std::string merges_path = cfg_.model_dir + "/tokenizer/merges.txt";
+    SpecialTokensConfig spec;
+    spec.bos_token = "<|endoftext|>";
+    spec.eos_token = "<|im_end|>";
+    spec.pad_token = "<|endoftext|>";
+
+    auto tok = std::make_unique<BpeTokenizer>(
+        BpeTokenizer::LoadFromFiles(vocab_path, merges_path, spec, false, true, true)
+    );
+    if (tok->vocab_size() == 0)
+    {
+        err = "failed to load Qwen3 BPE tokenizer from " + vocab_path;
+        return false;
+    }
+    tok->SetAdditionalSpecialTokens({ "<|endoftext|>", "<|im_start|>", "<|im_end|>" }, true);
+    tokenizer_ = std::move(tok);
+    return true;
+}
+
+bool Flux3Pipeline::load_text_encoder(std::string& err)
+{
+    if (te_loaded_)
+        return true;
+    configure_quant_net(text_encoder_);
+    const std::string p = cfg_.model_dir + "/text_encoder/text_encoder.ncnn.param";
+    const std::string b = cfg_.model_dir + "/text_encoder/text_encoder.ncnn.bin";
+    if (text_encoder_.load_param(p.c_str()) != 0 || text_encoder_.load_model(b.c_str()) != 0)
+    {
+        err = "failed to load text_encoder from " + p;
+        text_encoder_.clear();
+        return false;
+    }
+    te_loaded_ = true;
+    return true;
+}
+
+bool Flux3Pipeline::load_dit(bool need_cond, std::string& err)
+{
+    auto load_one = [&](ncnn::Net& net, const char* stem) -> bool {
+        configure_quant_net(net);
+        const std::string p = cfg_.model_dir + "/transformer/" + stem + ".ncnn.param";
+        const std::string b = cfg_.model_dir + "/transformer/" + stem + ".ncnn.bin";
+        if (net.load_param(p.c_str()) != 0 || net.load_model(b.c_str()) != 0)
+        {
+            err = "failed to load DiT subgraph " + p;
+            net.clear();
+            return false;
+        }
+        return true;
+    };
+
+    if (!time_mod_.is_loaded() && !time_mod_.load(cfg_.model_dir + "/transformer/time_mod.bin", err))
+        return false;
+
+    if (!dit_base_loaded_)
+    {
+        if (!load_one(early_txt_, "early_txt") ||
+            !load_one(early_img_, "early_img") ||
+            !load_one(single_blocks_, "single_blocks") ||
+            !load_one(out_head_, "out_head"))
+        {
+            unload_dit();
+            return false;
+        }
+        dit_base_loaded_ = true;
+    }
+
+    if (need_cond && !dit_cond_loaded_)
+    {
+        if (!load_one(early_cond_, "early_cond"))
+            return false;
+        dit_cond_loaded_ = true;
+    }
+    return true;
+}
+
+void Flux3Pipeline::unload_text_encoder()
+{
+    text_encoder_.clear();
+    te_loaded_ = false;
+}
+
+void Flux3Pipeline::unload_dit()
+{
+    early_txt_.clear();
+    early_img_.clear();
+    early_cond_.clear();
+    single_blocks_.clear();
+    out_head_.clear();
+    dit_base_loaded_ = false;
+    dit_cond_loaded_ = false;
+}
+
+void Flux3Pipeline::unload_all()
+{
+    unload_text_encoder();
+    unload_dit();
+    vae_.unload_all();
+    time_mod_.unload();
+}
+
+bool Flux3Pipeline::is_loaded() const
+{
+    return te_loaded_ || dit_base_loaded_ || vae_.encoder_loaded() || vae_.decoder_loaded();
+}
+
+bool Flux3Pipeline::encode_prompt(const std::string& prompt, ncnn::Mat& prompt_embeds, std::string& err)
+{
+    if (!load_tokenizer(err) || !load_text_encoder(err))
+        return false;
+
+    // Exact FLUX.3 Qwen3-VL chat template (no system prompt)
+    const std::string formatted = "<|im_start|>user\n" + prompt + "<|im_end|>\n<|im_start|>assistant\n";
+    std::vector<int> ids = tokenizer_->encode(formatted, false, false, false, false);
+    if (ids.empty())
+    {
+        err = "tokenizer produced empty token sequence";
+        return false;
+    }
+
+    const int max_seq = 8192;
+    const int pad_multiple = 80;
+    if ((int)ids.size() > max_seq)
+        ids.resize(max_seq);
+
+    const int real_len = (int)ids.size();
+    const int padded_len = std::min(((real_len + pad_multiple - 1) / pad_multiple) * pad_multiple, max_seq);
+    const int pad_id = tokenizer_->special_ids().pad_id >= 0 ? tokenizer_->special_ids().pad_id : 151643;
+    ids.resize(padded_len, pad_id);
+
+    // Input token IDs [padded_len] (int32 stored in ncnn::Mat)
+    ncnn::Mat ids_mat(padded_len);
+    int* ids_ptr = (int*)ids_mat.data;
+    for (int i = 0; i < padded_len; ++i)
+        ids_ptr[i] = ids[i];
+
+    // Causal attention mask [padded_len, padded_len] (mask pad keys inside Qwen3-VL)
+    ncnn::Mat mask_mat(padded_len, padded_len);
+    for (int i = 0; i < padded_len; ++i)
+    {
+        float* row = mask_mat.row(i);
+        for (int j = 0; j < padded_len; ++j)
+            row[j] = (j <= i && j < real_len) ? 0.0f : -1e9f;
+    }
+
+    // Position IDs: pad positions MUST be 1 to match FLUX.3 training environment (transformers 4.57)
+    std::vector<int> pos_ids(padded_len);
+    for (int i = 0; i < padded_len; ++i)
+        pos_ids[i] = (i < real_len) ? i : 1;
+
+    ncnn::Mat cos_mat, sin_mat;
+    compute_qwen3_text_rope(pos_ids, cos_mat, sin_mat);
+
+    ncnn::Extractor ex = text_encoder_.create_extractor();
+    if (ex.input("in0", ids_mat) != 0 ||
+        ex.input("in1", mask_mat) != 0 ||
+        ex.input("in2", cos_mat) != 0 ||
+        ex.input("in3", sin_mat) != 0 ||
+        ex.extract("out0", prompt_embeds) != 0)
+    {
+        err = "text_encoder inference failed";
+        return false;
+    }
+    return true;
+}
+
+bool Flux3Pipeline::generate(
+    const GenerateParams& params,
+    ncnn::Mat& out_rgb,
+    Timings& timings,
+    std::string& err,
+    const ProgressCallback& progress_cb
+)
+{
+    cancel_requested_.store(false, std::memory_order_relaxed);
+    timings = Timings{};
+    const auto t_total = Clock::now();
+
+    const bool has_cond = !params.ref_images.empty();
+    const int steps = params.steps > 0 ? params.steps : 16;
+
+    // 1. Encode Prompt
+    ncnn::Mat prompt_embeds;
+    {
+        const auto t0 = Clock::now();
+        if (!encode_prompt(params.prompt, prompt_embeds, err))
+            return false;
+        debug_mat_stats("prompt_embeds", prompt_embeds);
+        timings.text_encoder_ms = elapsed_ms(t0);
+    }
+    if (cfg_.low_vram)
+        unload_text_encoder();
+
+    if (cancel_requested_.load(std::memory_order_relaxed))
+    {
+        err = "cancelled";
+        return false;
+    }
+
+    // 2. Encode Reference Images (if Edit mode)
+    ReferenceCrop ref_crop;
+    ncnn::Mat cond_tokens;
+    ncnn::Mat cond_cos, cond_sin;
+    int out_w = params.width;
+    int out_h = params.height;
+    const bool user_specified_size = (out_w > 0 && out_h > 0);
+
+    if (has_cond)
+    {
+        const auto t0 = Clock::now();
+        std::vector<ncnn::Mat> processed_refs;
+        preprocess_reference_images(params.ref_images, processed_refs, ref_crop);
+
+        if (!user_specified_size && !processed_refs.empty())
+        {
+            out_w = processed_refs[0].w;
+            out_h = processed_refs[0].h;
+        }
+
+        if (!vae_.load_encoder(cfg_.model_dir, cfg_.gpu_id, cfg_.num_threads, err))
+            return false;
+
+        std::vector<ncnn::Mat> ref_tok_list, ref_cos_list, ref_sin_list;
+        for (size_t idx = 0; idx < processed_refs.size(); ++idx)
+        {
+            ncnn::Mat rtok;
+            int rlh = 0, rlw = 0;
+            if (!vae_.encode_to_tokens(processed_refs[idx], rtok, rlh, rlw, err))
+                return false;
+            ncnn::Mat rcos, rsin;
+            compute_flux3_image_rope(rlh, rlw, -(1 + (int)idx), rcos, rsin, 0.5f);
+            ref_tok_list.push_back(std::move(rtok));
+            ref_cos_list.push_back(std::move(rcos));
+            ref_sin_list.push_back(std::move(rsin));
+        }
+
+        cond_tokens = concat_tokens_seq(ref_tok_list);
+        cond_cos = concat_rope_seq(ref_cos_list);
+        cond_sin = concat_rope_seq(ref_sin_list);
+
+        if (cfg_.low_vram)
+            vae_.unload_encoder();
+        timings.vae_encoder_ms = elapsed_ms(t0);
+    }
+
+    if (out_w <= 0) out_w = 1024;
+    if (out_h <= 0) out_h = 1024;
+    out_w = std::max(64, (out_w / 16) * 16);
+    out_h = std::max(64, (out_h / 16) * 16);
+
+    const int lw = out_w / 16;
+    const int lh = out_h / 16;
+    const int seq_img = lh * lw;
+    const int seq_txt = prompt_embeds.h;
+    const int seq_cond = has_cond ? cond_tokens.h : 0;
+
+    // 3. Prepare 4-axis RoPE and initial Gaussian noise latents
+    ncnn::Mat txt_cos, txt_sin, img_cos, img_sin;
+    compute_flux3_text_rope(seq_txt, txt_cos, txt_sin);
+    compute_flux3_image_rope(lh, lw, 0, img_cos, img_sin, 0.5f);
+
+    ncnn::Mat joint_cos, joint_sin;
+    if (has_cond)
+    {
+        joint_cos = concat_rope_seq({ txt_cos, img_cos, cond_cos });
+        joint_sin = concat_rope_seq({ txt_sin, img_sin, cond_sin });
+    }
+    else
+    {
+        joint_cos = concat_rope_seq({ txt_cos, img_cos });
+        joint_sin = concat_rope_seq({ txt_sin, img_sin });
+    }
+
+    ncnn::Mat latents(128, seq_img);
+    {
+        std::mt19937_64 rng(params.seed);
+        std::normal_distribution<float> dist(0.0f, 1.0f);
+        float* ptr = latents;
+        const size_t n = latents.total();
+        for (size_t i = 0; i < n; ++i)
+            ptr[i] = dist(rng);
+    }
+
+    // 4. DiT Flow-Map Denoising Loop
+    {
+        const auto t0 = Clock::now();
+        if (!load_dit(has_cond, err))
+            return false;
+
+        const std::vector<float> sigmas = build_flux3_sigmas(steps, 6.93f);
+        StepModulations mods;
+
+        for (int step = 0; step < steps; ++step)
+        {
+            if (cancel_requested_.load(std::memory_order_relaxed))
+            {
+                err = "cancelled";
+                return false;
+            }
+
+            const float sigma_curr = sigmas[step];
+            const float sigma_next = sigmas[step + 1];
+            time_mod_.compute(sigma_curr, sigma_next, has_cond, mods);
+
+            // Stage 1: Early Per-Mode Blocks
+            ncnn::Mat h_txt;
+            {
+                ncnn::Extractor ex = early_txt_.create_extractor();
+                if (ex.input("in0", prompt_embeds) != 0 ||
+                    ex.input("mod_shift", mods.early_txt.shift) != 0 ||
+                    ex.input("mod_scale1", mods.early_txt.scale1) != 0 ||
+                    ex.input("mod_gate", mods.early_txt.gate) != 0 ||
+                    ex.input("cos", txt_cos) != 0 ||
+                    ex.input("sin", txt_sin) != 0 ||
+                    ex.extract("out0", h_txt) != 0)
+                {
+                    err = "early_txt inference failed";
+                    return false;
+                }
+            }
+
+            ncnn::Mat h_img;
+            {
+                ncnn::Extractor ex = early_img_.create_extractor();
+                if (ex.input("in0", latents) != 0 ||
+                    ex.input("mod_shift", mods.early_img.shift) != 0 ||
+                    ex.input("mod_scale1", mods.early_img.scale1) != 0 ||
+                    ex.input("mod_gate", mods.early_img.gate) != 0 ||
+                    ex.input("cos", img_cos) != 0 ||
+                    ex.input("sin", img_sin) != 0 ||
+                    ex.extract("out0", h_img) != 0)
+                {
+                    err = "early_img inference failed";
+                    return false;
+                }
+            }
+
+            ncnn::Mat h_cond;
+            if (has_cond)
+            {
+                ncnn::Extractor ex = early_cond_.create_extractor();
+                if (ex.input("in0", cond_tokens) != 0 ||
+                    ex.input("mod_shift", mods.early_cond.shift) != 0 ||
+                    ex.input("mod_scale1", mods.early_cond.scale1) != 0 ||
+                    ex.input("mod_gate", mods.early_cond.gate) != 0 ||
+                    ex.input("cos", cond_cos) != 0 ||
+                    ex.input("sin", cond_sin) != 0 ||
+                    ex.extract("out0", h_cond) != 0)
+                {
+                    err = "early_cond inference failed";
+                    return false;
+                }
+            }
+
+            // Stage 2: 28 Joint Single-Stream Blocks over [txt | img | (cond)]
+            ncnn::Mat h_joint = has_cond
+                ? concat_tokens_seq({ h_txt, h_img, h_cond })
+                : concat_tokens_seq({ h_txt, h_img });
+
+            ncnn::Mat s_shift, s_scale1, s_gate;
+            fill_broadcast_mod(
+                mods.single_txt, seq_txt,
+                mods.single_img, seq_img,
+                has_cond ? &mods.single_cond : nullptr, seq_cond,
+                s_shift, s_scale1, s_gate
+            );
+
+            ncnn::Mat out_joint;
+            {
+                ncnn::Extractor ex = single_blocks_.create_extractor();
+                if (ex.input("in0", h_joint) != 0 ||
+                    ex.input("mod_shift", s_shift) != 0 ||
+                    ex.input("mod_scale1", s_scale1) != 0 ||
+                    ex.input("mod_gate", s_gate) != 0 ||
+                    ex.input("cos", joint_cos) != 0 ||
+                    ex.input("sin", joint_sin) != 0 ||
+                    ex.extract("out0", out_joint) != 0)
+                {
+                    err = "single_blocks inference failed";
+                    return false;
+                }
+            }
+
+            // Stage 3: Output head on image slice [seq_txt .. seq_txt + seq_img)
+            ncnn::Mat img_slice = out_joint.row_range(seq_txt, seq_img);
+            ncnn::Mat velocity;
+            {
+                ncnn::Extractor ex = out_head_.create_extractor();
+                if (ex.input("in0", img_slice) != 0 ||
+                    ex.input("out_scale1", mods.out_scale1) != 0 ||
+                    ex.input("out_shift", mods.out_shift) != 0 ||
+                    ex.extract("out0", velocity) != 0)
+                {
+                    err = "out_head inference failed";
+                    return false;
+                }
+            }
+
+            euler_step(latents, velocity, sigma_curr, sigma_next);
+
+            if (step == 0 || step + 1 == steps)
+            {
+                debug_mat_stats("h_txt", h_txt);
+                debug_mat_stats("h_img", h_img);
+                debug_mat_stats("out_joint", out_joint);
+                debug_mat_stats("velocity", velocity);
+                debug_mat_stats("latents", latents);
+            }
+
+            if (progress_cb)
+                progress_cb(step + 1, steps);
+        }
+
+        if (cfg_.low_vram)
+            unload_dit();
+        timings.transformer_ms = elapsed_ms(t0);
+    }
+
+    // 5. VAE Decode
+    {
+        const auto t0 = Clock::now();
+        if (!vae_.load_decoder(cfg_.model_dir, cfg_.gpu_id, cfg_.num_threads, err))
+            return false;
+
+        const bool use_tiled = cfg_.low_vram || ((long long)out_w * out_h > 1024LL * 1024LL);
+        if (!vae_.decode_from_tokens(latents, lh, lw, out_rgb, use_tiled, err))
+            return false;
+
+        if (has_cond && !user_specified_size && ref_crop.valid)
+            out_rgb = crop_rgb_image(out_rgb, ref_crop);
+
+        if (cfg_.low_vram || !cfg_.keep_resident)
+            vae_.unload_decoder();
+        timings.vae_decoder_ms = elapsed_ms(t0);
+    }
+
+    if (!cfg_.keep_resident)
+        unload_all();
+
+    timings.total_ms = elapsed_ms(t_total);
+    return true;
+}
+
+} // namespace flux3

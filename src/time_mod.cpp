@@ -1,0 +1,212 @@
+#include "time_mod.h"
+
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+
+namespace flux3 {
+
+static inline float bf16_to_f32(uint16_t b)
+{
+    uint32_t u = ((uint32_t)b) << 16;
+    float f;
+    std::memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+static inline float silu_f32(float x)
+{
+    return x / (1.0f + std::exp(-x));
+}
+
+/// Timesteps(num_channels=256, flip_sin_to_cos=True, downscale_freq_shift=0)
+static void sinusoidal_timestep_embed(float t_scaled, int num_channels, std::vector<float>& out)
+{
+    const int half = num_channels / 2;
+    out.resize(num_channels);
+    const double max_period = 10000.0;
+    const double log_max = std::log(max_period);
+    for (int i = 0; i < half; ++i)
+    {
+        const double exponent = -log_max * (double)i / (double)half;
+        const double angle = (double)t_scaled * std::exp(exponent);
+        // flip_sin_to_cos = True -> [cos, sin]
+        out[i] = (float)std::cos(angle);
+        out[half + i] = (float)std::sin(angle);
+    }
+}
+
+static void matvec_bf16(const std::vector<uint16_t>& w, int out_dim, int in_dim, const float* x, float* y)
+{
+    for (int r = 0; r < out_dim; ++r)
+    {
+        const uint16_t* row = w.data() + (size_t)r * (size_t)in_dim;
+        float acc = 0.0f;
+        for (int c = 0; c < in_dim; ++c)
+            acc += bf16_to_f32(row[c]) * x[c];
+        y[r] = acc;
+    }
+}
+
+static void split_stream_mod(const std::vector<float>& raw, int dim, StreamMod& m)
+{
+    m.shift.create(dim, 1);
+    m.scale1.create(dim, 1);
+    m.gate.create(dim, 1);
+    float* sh = m.shift;
+    float* sc = m.scale1;
+    float* gt = m.gate;
+    for (int i = 0; i < dim; ++i)
+    {
+        sh[i] = raw[i];
+        sc[i] = 1.0f + raw[dim + i];
+        gt[i] = raw[2 * dim + i];
+    }
+}
+
+bool TimeModulator::load(const std::string& path, std::string& err)
+{
+    unload();
+    FILE* fp = std::fopen(path.c_str(), "rb");
+    if (!fp)
+    {
+        err = "failed to open " + path;
+        return false;
+    }
+
+    char magic[4] = {};
+    uint32_t header[4] = {};
+    if (std::fread(magic, 1, 4, fp) != 4 || std::memcmp(magic, "F3TM", 4) != 0 ||
+        std::fread(header, sizeof(uint32_t), 4, fp) != 4)
+    {
+        std::fclose(fp);
+        err = "invalid F3TM header in " + path;
+        return false;
+    }
+
+    dim_ = (int)header[1];
+    time_ch_ = (int)header[2];
+    flow_map_ = header[3] != 0;
+
+    auto read_mat = [&](std::vector<uint16_t>& dst, size_t count) -> bool {
+        dst.resize(count);
+        return std::fread(dst.data(), sizeof(uint16_t), count, fp) == count;
+    };
+
+    const size_t d = (size_t)dim_;
+    const size_t tc = (size_t)time_ch_;
+    bool ok = read_mat(t_lin1_, d * tc) && read_mat(t_lin2_, d * d);
+    if (ok && flow_map_)
+        ok = read_mat(tgt_lin1_, d * tc) && read_mat(tgt_lin2_, d * d);
+    if (ok)
+    {
+        ok = read_mat(early_img_, 3 * d * d) &&
+             read_mat(early_cond_, 3 * d * d) &&
+             read_mat(early_txt_, 3 * d * d) &&
+             read_mat(single_img_, 3 * d * d) &&
+             read_mat(single_cond_, 3 * d * d) &&
+             read_mat(single_txt_, 3 * d * d) &&
+             read_mat(norm_out_, 2 * d * d);
+    }
+    std::fclose(fp);
+    if (!ok)
+    {
+        unload();
+        err = "truncated F3TM file: " + path;
+        return false;
+    }
+    loaded_ = true;
+    return true;
+}
+
+void TimeModulator::unload()
+{
+    loaded_ = false;
+    t_lin1_.clear(); t_lin1_.shrink_to_fit();
+    t_lin2_.clear(); t_lin2_.shrink_to_fit();
+    tgt_lin1_.clear(); tgt_lin1_.shrink_to_fit();
+    tgt_lin2_.clear(); tgt_lin2_.shrink_to_fit();
+    early_img_.clear(); early_img_.shrink_to_fit();
+    early_cond_.clear(); early_cond_.shrink_to_fit();
+    early_txt_.clear(); early_txt_.shrink_to_fit();
+    single_img_.clear(); single_img_.shrink_to_fit();
+    single_cond_.clear(); single_cond_.shrink_to_fit();
+    single_txt_.clear(); single_txt_.shrink_to_fit();
+    norm_out_.clear(); norm_out_.shrink_to_fit();
+}
+
+void TimeModulator::compute(float timestep, float target_timestep, bool has_cond, StepModulations& out) const
+{
+    std::vector<float> t_proj, h1(dim_), img_temb(dim_), zero_temb(dim_);
+
+    // image_temb = timestep_embedder(time_proj(timestep * 1000))
+    sinusoidal_timestep_embed(timestep * 1000.0f, time_ch_, t_proj);
+    matvec_bf16(t_lin1_, dim_, time_ch_, t_proj.data(), h1.data());
+    for (int i = 0; i < dim_; ++i) h1[i] = silu_f32(h1[i]);
+    matvec_bf16(t_lin2_, dim_, dim_, h1.data(), img_temb.data());
+
+    // zero_temb = timestep_embedder(time_proj(0))
+    sinusoidal_timestep_embed(0.0f, time_ch_, t_proj);
+    matvec_bf16(t_lin1_, dim_, time_ch_, t_proj.data(), h1.data());
+    for (int i = 0; i < dim_; ++i) h1[i] = silu_f32(h1[i]);
+    matvec_bf16(t_lin2_, dim_, dim_, h1.data(), zero_temb.data());
+
+    if (flow_map_)
+    {
+        std::vector<float> tgt_temb(dim_);
+        sinusoidal_timestep_embed(target_timestep * 1000.0f, time_ch_, t_proj);
+        matvec_bf16(tgt_lin1_, dim_, time_ch_, t_proj.data(), h1.data());
+        for (int i = 0; i < dim_; ++i) h1[i] = silu_f32(h1[i]);
+        matvec_bf16(tgt_lin2_, dim_, dim_, h1.data(), tgt_temb.data());
+        for (int i = 0; i < dim_; ++i)
+        {
+            img_temb[i] += tgt_temb[i];
+            zero_temb[i] += tgt_temb[i];
+        }
+    }
+
+    std::vector<float> img_act(dim_), zero_act(dim_);
+    for (int i = 0; i < dim_; ++i)
+    {
+        img_act[i] = silu_f32(img_temb[i]);
+        zero_act[i] = silu_f32(zero_temb[i]);
+    }
+
+    std::vector<float> mod_buf(3 * dim_);
+
+    matvec_bf16(early_txt_, 3 * dim_, dim_, zero_act.data(), mod_buf.data());
+    split_stream_mod(mod_buf, dim_, out.early_txt);
+
+    matvec_bf16(single_txt_, 3 * dim_, dim_, zero_act.data(), mod_buf.data());
+    split_stream_mod(mod_buf, dim_, out.single_txt);
+
+    matvec_bf16(early_img_, 3 * dim_, dim_, img_act.data(), mod_buf.data());
+    split_stream_mod(mod_buf, dim_, out.early_img);
+
+    matvec_bf16(single_img_, 3 * dim_, dim_, img_act.data(), mod_buf.data());
+    split_stream_mod(mod_buf, dim_, out.single_img);
+
+    if (has_cond)
+    {
+        matvec_bf16(early_cond_, 3 * dim_, dim_, zero_act.data(), mod_buf.data());
+        split_stream_mod(mod_buf, dim_, out.early_cond);
+
+        matvec_bf16(single_cond_, 3 * dim_, dim_, zero_act.data(), mod_buf.data());
+        split_stream_mod(mod_buf, dim_, out.single_cond);
+    }
+
+    // norm_out: Flux3AdaLayerNorm chunks (scale, shift) in that order!
+    std::vector<float> out_buf(2 * dim_);
+    matvec_bf16(norm_out_, 2 * dim_, dim_, img_act.data(), out_buf.data());
+    out.out_scale1.create(dim_, 1);
+    out.out_shift.create(dim_, 1);
+    float* osc = out.out_scale1;
+    float* osh = out.out_shift;
+    for (int i = 0; i < dim_; ++i)
+    {
+        osc[i] = 1.0f + out_buf[i];
+        osh[i] = out_buf[dim_ + i];
+    }
+}
+
+} // namespace flux3
