@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -435,6 +436,308 @@ void main()
     const vec4 v = vec4(buffer_ld4(val_data, idx));
     const vec4 act = g / (vec4(1.0) + exp(-g));
     buffer_st4(y_data, idx, afpvec4(act * v));
+}
+)GLSL";
+
+static const char* k_flux3_qkv_rope_p4_shader = R"GLSL(
+#version 450
+
+layout (binding = 0) readonly buffer qkv_blob { sfpvec4 qkv_data[]; };
+layout (binding = 1) readonly buffer cos_blob { sfpvec4 cos_data[]; };
+layout (binding = 2) readonly buffer sin_blob { sfpvec4 sin_data[]; };
+layout (binding = 3) readonly buffer qg_blob { float qg_data[]; };
+layout (binding = 4) readonly buffer kg_blob { float kg_data[]; };
+layout (binding = 5) writeonly buffer q_out_blob { sfp q_out[]; };
+layout (binding = 6) writeonly buffer k_out_blob { sfp k_out[]; };
+layout (binding = 7) writeonly buffer v_out_blob { sfp v_out[]; };
+
+layout (push_constant) uniform parameter
+{
+    int S4;
+    int total_w;
+    int q_cstep;
+    int k_cstep;
+    int v_cstep;
+    float eps;
+} p;
+
+shared vec4 s_rms[64];
+
+void main()
+{
+    const int head = int(gl_WorkGroupID.x);
+    const int r4 = int(gl_WorkGroupID.y);
+    const int k = int(gl_LocalInvocationID.x); // 0..63
+    if (head >= 24 || r4 >= p.S4)
+        return;
+
+    const int d0 = k * 2;
+    const int d1 = d0 + 1;
+    const int row_base = r4 * p.total_w;
+    const int h_off = head * 128;
+
+    const vec4 cv = vec4(buffer_ld4(cos_data, r4 * 64 + k));
+    const vec4 sv = vec4(buffer_ld4(sin_data, r4 * 64 + k));
+    const int r0 = r4 * 4;
+
+    // 1. Q: RMSNorm + q_gamma + interleaved RoPE -> [128, S, 24]
+    vec4 q0 = vec4(buffer_ld4(qkv_data, row_base + h_off + d0));
+    vec4 q1 = vec4(buffer_ld4(qkv_data, row_base + h_off + d1));
+    s_rms[k] = q0 * q0 + q1 * q1;
+    barrier();
+    for (int stride = 32; stride > 0; stride >>= 1)
+    {
+        if (k < stride)
+            s_rms[k] += s_rms[k + stride];
+        barrier();
+    }
+    const vec4 q_inv = inversesqrt(s_rms[0] * (1.0 / 128.0) + vec4(p.eps));
+    q0 = q0 * q_inv * qg_data[d0];
+    q1 = q1 * q_inv * qg_data[d1];
+    const vec4 qr0 = q0 * cv - q1 * sv;
+    const vec4 qr1 = q0 * sv + q1 * cv;
+    const int q_base = head * p.q_cstep + r0 * 128 + d0;
+    buffer_st1(q_out, q_base + 0 * 128 + 0, afp(qr0.x));
+    buffer_st1(q_out, q_base + 0 * 128 + 1, afp(qr1.x));
+    buffer_st1(q_out, q_base + 1 * 128 + 0, afp(qr0.y));
+    buffer_st1(q_out, q_base + 1 * 128 + 1, afp(qr1.y));
+    buffer_st1(q_out, q_base + 2 * 128 + 0, afp(qr0.z));
+    buffer_st1(q_out, q_base + 2 * 128 + 1, afp(qr1.z));
+    buffer_st1(q_out, q_base + 3 * 128 + 0, afp(qr0.w));
+    buffer_st1(q_out, q_base + 3 * 128 + 1, afp(qr1.w));
+    barrier();
+
+    // 2. K: RMSNorm + k_gamma + interleaved RoPE -> [128, S, 24]
+    vec4 k0 = vec4(buffer_ld4(qkv_data, row_base + 3072 + h_off + d0));
+    vec4 k1 = vec4(buffer_ld4(qkv_data, row_base + 3072 + h_off + d1));
+    s_rms[k] = k0 * k0 + k1 * k1;
+    barrier();
+    for (int stride = 32; stride > 0; stride >>= 1)
+    {
+        if (k < stride)
+            s_rms[k] += s_rms[k + stride];
+        barrier();
+    }
+    const vec4 k_inv = inversesqrt(s_rms[0] * (1.0 / 128.0) + vec4(p.eps));
+    k0 = k0 * k_inv * kg_data[d0];
+    k1 = k1 * k_inv * kg_data[d1];
+    const vec4 kr0 = k0 * cv - k1 * sv;
+    const vec4 kr1 = k0 * sv + k1 * cv;
+    const int k_base = head * p.k_cstep + r0 * 128 + d0;
+    buffer_st1(k_out, k_base + 0 * 128 + 0, afp(kr0.x));
+    buffer_st1(k_out, k_base + 0 * 128 + 1, afp(kr1.x));
+    buffer_st1(k_out, k_base + 1 * 128 + 0, afp(kr0.y));
+    buffer_st1(k_out, k_base + 1 * 128 + 1, afp(kr1.y));
+    buffer_st1(k_out, k_base + 2 * 128 + 0, afp(kr0.z));
+    buffer_st1(k_out, k_base + 2 * 128 + 1, afp(kr1.z));
+    buffer_st1(k_out, k_base + 3 * 128 + 0, afp(kr0.w));
+    buffer_st1(k_out, k_base + 3 * 128 + 1, afp(kr1.w));
+
+    // 3. V: direct permute unpack -> [128, S, 24]
+    const vec4 v0 = vec4(buffer_ld4(qkv_data, row_base + 6144 + h_off + d0));
+    const vec4 v1 = vec4(buffer_ld4(qkv_data, row_base + 6144 + h_off + d1));
+    const int v_base = head * p.v_cstep + r0 * 128 + d0;
+    buffer_st1(v_out, v_base + 0 * 128 + 0, afp(v0.x));
+    buffer_st1(v_out, v_base + 0 * 128 + 1, afp(v1.x));
+    buffer_st1(v_out, v_base + 1 * 128 + 0, afp(v0.y));
+    buffer_st1(v_out, v_base + 1 * 128 + 1, afp(v1.y));
+    buffer_st1(v_out, v_base + 2 * 128 + 0, afp(v0.z));
+    buffer_st1(v_out, v_base + 2 * 128 + 1, afp(v1.z));
+    buffer_st1(v_out, v_base + 3 * 128 + 0, afp(v0.w));
+    buffer_st1(v_out, v_base + 3 * 128 + 1, afp(v1.w));
+}
+)GLSL";
+
+static const char* k_flux3_qkv_rope_p1_shader = R"GLSL(
+#version 450
+
+layout (binding = 0) readonly buffer qkv_blob { sfp qkv_data[]; };
+layout (binding = 1) readonly buffer cos_blob { sfp cos_data[]; };
+layout (binding = 2) readonly buffer sin_blob { sfp sin_data[]; };
+layout (binding = 3) readonly buffer qg_blob { float qg_data[]; };
+layout (binding = 4) readonly buffer kg_blob { float kg_data[]; };
+layout (binding = 5) writeonly buffer q_out_blob { sfp q_out[]; };
+layout (binding = 6) writeonly buffer k_out_blob { sfp k_out[]; };
+layout (binding = 7) writeonly buffer v_out_blob { sfp v_out[]; };
+
+layout (push_constant) uniform parameter
+{
+    int S;
+    int total_w;
+    int q_cstep;
+    int k_cstep;
+    int v_cstep;
+    float eps;
+} p;
+
+shared float s_rms[64];
+
+void main()
+{
+    const int head = int(gl_WorkGroupID.x);
+    const int r = int(gl_WorkGroupID.y);
+    const int k = int(gl_LocalInvocationID.x);
+    if (head >= 24 || r >= p.S)
+        return;
+
+    const int d0 = k * 2;
+    const int d1 = d0 + 1;
+    const int row_base = r * p.total_w;
+    const int h_off = head * 128;
+
+    const float cv = float(buffer_ld1(cos_data, r * 64 + k));
+    const float sv = float(buffer_ld1(sin_data, r * 64 + k));
+
+    float q0 = float(buffer_ld1(qkv_data, row_base + h_off + d0));
+    float q1 = float(buffer_ld1(qkv_data, row_base + h_off + d1));
+    s_rms[k] = q0 * q0 + q1 * q1;
+    barrier();
+    for (int stride = 32; stride > 0; stride >>= 1)
+    {
+        if (k < stride)
+            s_rms[k] += s_rms[k + stride];
+        barrier();
+    }
+    const float q_inv = inversesqrt(s_rms[0] * (1.0 / 128.0) + p.eps);
+    q0 = q0 * q_inv * qg_data[d0];
+    q1 = q1 * q_inv * qg_data[d1];
+    const int q_base = head * p.q_cstep + r * 128 + d0;
+    buffer_st1(q_out, q_base + 0, afp(q0 * cv - q1 * sv));
+    buffer_st1(q_out, q_base + 1, afp(q0 * sv + q1 * cv));
+    barrier();
+
+    float k0 = float(buffer_ld1(qkv_data, row_base + 3072 + h_off + d0));
+    float k1 = float(buffer_ld1(qkv_data, row_base + 3072 + h_off + d1));
+    s_rms[k] = k0 * k0 + k1 * k1;
+    barrier();
+    for (int stride = 32; stride > 0; stride >>= 1)
+    {
+        if (k < stride)
+            s_rms[k] += s_rms[k + stride];
+        barrier();
+    }
+    const float k_inv = inversesqrt(s_rms[0] * (1.0 / 128.0) + p.eps);
+    k0 = k0 * k_inv * kg_data[d0];
+    k1 = k1 * k_inv * kg_data[d1];
+    const int k_base = head * p.k_cstep + r * 128 + d0;
+    buffer_st1(k_out, k_base + 0, afp(k0 * cv - k1 * sv));
+    buffer_st1(k_out, k_base + 1, afp(k0 * sv + k1 * cv));
+
+    const float v0 = float(buffer_ld1(qkv_data, row_base + 6144 + h_off + d0));
+    const float v1 = float(buffer_ld1(qkv_data, row_base + 6144 + h_off + d1));
+    const int v_base = head * p.v_cstep + r * 128 + d0;
+    buffer_st1(v_out, v_base + 0, afp(v0));
+    buffer_st1(v_out, v_base + 1, afp(v1));
+}
+)GLSL";
+
+static const char* k_flux3_qkv_swiglu_p4_shader = R"GLSL(
+#version 450
+
+layout (binding = 0) readonly buffer qkv_blob { sfpvec4 qkv_data[]; };
+layout (binding = 1) writeonly buffer ff_blob { sfpvec4 ff_data[]; };
+
+layout (push_constant) uniform parameter
+{
+    int S4;
+    int total_w;
+    int ff_dim;
+} p;
+
+void main()
+{
+    const int c = int(gl_GlobalInvocationID.x);
+    const int r4 = int(gl_GlobalInvocationID.y);
+    if (c >= p.ff_dim || r4 >= p.S4)
+        return;
+    const int row_base = r4 * p.total_w;
+    const vec4 g = vec4(buffer_ld4(qkv_data, row_base + 9216 + c));
+    const vec4 v = vec4(buffer_ld4(qkv_data, row_base + 9216 + p.ff_dim + c));
+    const vec4 act = g / (vec4(1.0) + exp(-g));
+    buffer_st4(ff_data, r4 * p.ff_dim + c, afpvec4(act * v));
+}
+)GLSL";
+
+static const char* k_flux3_qkv_swiglu_p1_shader = R"GLSL(
+#version 450
+
+layout (binding = 0) readonly buffer qkv_blob { sfp qkv_data[]; };
+layout (binding = 1) writeonly buffer ff_blob { sfp ff_data[]; };
+
+layout (push_constant) uniform parameter
+{
+    int S;
+    int total_w;
+    int ff_dim;
+} p;
+
+void main()
+{
+    const int c = int(gl_GlobalInvocationID.x);
+    const int r = int(gl_GlobalInvocationID.y);
+    if (c >= p.ff_dim || r >= p.S)
+        return;
+    const int row_base = r * p.total_w;
+    const float g = float(buffer_ld1(qkv_data, row_base + 9216 + c));
+    const float v = float(buffer_ld1(qkv_data, row_base + 9216 + p.ff_dim + c));
+    const float act = g / (1.0 + exp(-g));
+    buffer_st1(ff_data, r * p.ff_dim + c, afp(act * v));
+}
+)GLSL";
+
+static const char* k_flux3_attn_unpack_p4_shader = R"GLSL(
+#version 450
+
+layout (binding = 0) readonly buffer sdpa_blob { sfp sdpa_data[]; };
+layout (binding = 1) writeonly buffer out_blob { sfpvec4 out_data[]; };
+
+layout (push_constant) uniform parameter
+{
+    int S4;
+    int in_cstep;
+} p;
+
+void main()
+{
+    const int col = int(gl_GlobalInvocationID.x);
+    const int r4 = int(gl_GlobalInvocationID.y);
+    if (col >= 3072 || r4 >= p.S4)
+        return;
+    const int head = col >> 7;
+    const int d = col & 127;
+    const int base = head * p.in_cstep + (r4 * 4) * 128 + d;
+    const vec4 v = vec4(
+        float(buffer_ld1(sdpa_data, base + 0 * 128)),
+        float(buffer_ld1(sdpa_data, base + 1 * 128)),
+        float(buffer_ld1(sdpa_data, base + 2 * 128)),
+        float(buffer_ld1(sdpa_data, base + 3 * 128))
+    );
+    buffer_st4(out_data, r4 * 3072 + col, afpvec4(v));
+}
+)GLSL";
+
+static const char* k_flux3_attn_unpack_p1_shader = R"GLSL(
+#version 450
+
+layout (binding = 0) readonly buffer sdpa_blob { sfp sdpa_data[]; };
+layout (binding = 1) writeonly buffer out_blob { sfp out_data[]; };
+
+layout (push_constant) uniform parameter
+{
+    int S;
+    int in_cstep;
+} p;
+
+void main()
+{
+    const int col = int(gl_GlobalInvocationID.x);
+    const int r = int(gl_GlobalInvocationID.y);
+    if (col >= 3072 || r >= p.S)
+        return;
+    const int head = col >> 7;
+    const int d = col & 127;
+    const float v = float(buffer_ld1(sdpa_data, head * p.in_cstep + r * 128 + d));
+    buffer_st1(out_data, r * 3072 + col, afp(v));
 }
 )GLSL";
 
@@ -961,6 +1264,313 @@ private:
 #endif
 };
 
+class Flux3QkvRopeSwiGLU : public ncnn::Layer {
+public:
+    Flux3QkvRopeSwiGLU()
+    {
+        one_blob_only = false;
+        support_inplace = false;
+        support_vulkan = true;
+        support_vulkan_packing = true;
+        support_vulkan_any_packing = false;
+        support_packing = false;
+        support_bf16_storage = true;
+        support_fp16_storage = false;
+    }
+
+    int load_param(const ncnn::ParamDict& pd) override
+    {
+        eps_ = pd.get(0, 1e-6f);
+        ff_dim_ = pd.get(1, 9216);
+        return 0;
+    }
+
+    int load_model(const ncnn::ModelBin& mb) override
+    {
+        q_gamma_ = mb.load(128, 1);
+        k_gamma_ = mb.load(128, 1);
+        if (q_gamma_.empty() || k_gamma_.empty())
+            return -100;
+        return 0;
+    }
+
+    int forward(const std::vector<ncnn::Mat>& bottom_blobs, std::vector<ncnn::Mat>& top_blobs, const ncnn::Option& opt) const override
+    {
+        const ncnn::Mat& qkv = bottom_blobs[0];
+        const ncnn::Mat& cos_m = bottom_blobs[1];
+        const ncnn::Mat& sin_m = bottom_blobs[2];
+        const int S = qkv.h;
+
+        ncnn::Mat& q_out = top_blobs[0];
+        ncnn::Mat& k_out = top_blobs[1];
+        ncnn::Mat& v_out = top_blobs[2];
+        ncnn::Mat& ff_out = top_blobs[3];
+        q_out.create(128, S, 24, 4u, opt.blob_allocator);
+        k_out.create(128, S, 24, 4u, opt.blob_allocator);
+        v_out.create(128, S, 24, 4u, opt.blob_allocator);
+        ff_out.create(ff_dim_, S, 4u, opt.blob_allocator);
+        if (q_out.empty() || k_out.empty() || v_out.empty() || ff_out.empty())
+            return -100;
+
+        const float* qg = q_gamma_;
+        const float* kg = k_gamma_;
+
+        for (int r = 0; r < S; ++r)
+        {
+            const float* row = qkv.row(r);
+            const float* cr = cos_m.row(r);
+            const float* sr = sin_m.row(r);
+
+            for (int h = 0; h < 24; ++h)
+            {
+                const float* qr = row + h * 128;
+                double qsq = 0.0;
+                for (int d = 0; d < 128; ++d) qsq += (double)qr[d] * qr[d];
+                const float qinv = 1.0f / std::sqrt((float)(qsq / 128.0) + eps_);
+                float* qdst = q_out.channel(h).row(r);
+                for (int k = 0; k < 64; ++k)
+                {
+                    const float x0 = qr[k * 2] * qinv * qg[k * 2];
+                    const float x1 = qr[k * 2 + 1] * qinv * qg[k * 2 + 1];
+                    qdst[k * 2] = x0 * cr[k] - x1 * sr[k];
+                    qdst[k * 2 + 1] = x0 * sr[k] + x1 * cr[k];
+                }
+
+                const float* kr = row + 3072 + h * 128;
+                double ksq = 0.0;
+                for (int d = 0; d < 128; ++d) ksq += (double)kr[d] * kr[d];
+                const float kinv = 1.0f / std::sqrt((float)(ksq / 128.0) + eps_);
+                float* kdst = k_out.channel(h).row(r);
+                for (int k = 0; k < 64; ++k)
+                {
+                    const float x0 = kr[k * 2] * kinv * kg[k * 2];
+                    const float x1 = kr[k * 2 + 1] * kinv * kg[k * 2 + 1];
+                    kdst[k * 2] = x0 * cr[k] - x1 * sr[k];
+                    kdst[k * 2 + 1] = x0 * sr[k] + x1 * cr[k];
+                }
+
+                std::memcpy(v_out.channel(h).row(r), row + 6144 + h * 128, 128 * sizeof(float));
+            }
+
+            const float* gr = row + 9216;
+            const float* vr = row + 9216 + ff_dim_;
+            float* fdst = ff_out.row(r);
+            for (int c = 0; c < ff_dim_; ++c)
+                fdst[c] = (gr[c] / (1.0f + std::exp(-gr[c]))) * vr[c];
+        }
+        return 0;
+    }
+
+#if NCNN_VULKAN
+    int upload_model(ncnn::VkTransfer& cmd, const ncnn::Option& opt) override
+    {
+        ncnn::Option opt_f32 = opt;
+        opt_f32.use_bf16_packed = false;
+        opt_f32.use_bf16_storage = false;
+        opt_f32.use_fp16_packed = false;
+        opt_f32.use_fp16_storage = false;
+        cmd.record_upload(q_gamma_, q_gamma_vk_, opt_f32);
+        cmd.record_upload(k_gamma_, k_gamma_vk_, opt_f32);
+        return 0;
+    }
+
+    int create_pipeline(const ncnn::Option& opt) override
+    {
+        if (!opt.use_vulkan_compute || !vkdev) return 0;
+        auto build = [&](const char* src, int lx, ncnn::Pipeline*& out_p) -> bool {
+            std::vector<uint32_t> spirv;
+            if (compile_flux3_spirv_cached(src, opt, spirv) != 0 || spirv.empty())
+                return false;
+            ncnn::Pipeline* p = new ncnn::Pipeline(vkdev);
+            p->set_local_size_xyz(lx, 1, 1);
+            if (p->create(spirv.data(), spirv.size() * 4, std::vector<ncnn::vk_specialization_type>()) != 0)
+            {
+                delete p;
+                return false;
+            }
+            out_p = p;
+            return true;
+        };
+        if (!build(k_flux3_qkv_rope_p4_shader, 64, pipe_qkv_p4_) ||
+            !build(k_flux3_qkv_rope_p1_shader, 64, pipe_qkv_p1_) ||
+            !build(k_flux3_qkv_swiglu_p4_shader, 256, pipe_swiglu_p4_) ||
+            !build(k_flux3_qkv_swiglu_p1_shader, 256, pipe_swiglu_p1_))
+            return -1;
+        return 0;
+    }
+
+    int destroy_pipeline(const ncnn::Option&) override
+    {
+        delete pipe_qkv_p4_; pipe_qkv_p4_ = nullptr;
+        delete pipe_qkv_p1_; pipe_qkv_p1_ = nullptr;
+        delete pipe_swiglu_p4_; pipe_swiglu_p4_ = nullptr;
+        delete pipe_swiglu_p1_; pipe_swiglu_p1_ = nullptr;
+        q_gamma_vk_.release();
+        k_gamma_vk_.release();
+        return 0;
+    }
+
+    int forward(const std::vector<ncnn::VkMat>& bottom_blobs, std::vector<ncnn::VkMat>& top_blobs, ncnn::VkCompute& cmd, const ncnn::Option& opt) const override
+    {
+        const ncnn::VkMat& qkv = bottom_blobs[0];
+        const ncnn::VkMat& cos_m = bottom_blobs[1];
+        const ncnn::VkMat& sin_m = bottom_blobs[2];
+        const int ep = qkv.elempack;
+        const int H = qkv.h;
+        const int S = H * ep;
+        const size_t es1 = qkv.elemsize / (size_t)ep;
+
+        ncnn::VkMat& q_out = top_blobs[0];
+        ncnn::VkMat& k_out = top_blobs[1];
+        ncnn::VkMat& v_out = top_blobs[2];
+        ncnn::VkMat& ff_out = top_blobs[3];
+        q_out.create(128, S, 24, es1, 1, opt.blob_vkallocator);
+        k_out.create(128, S, 24, es1, 1, opt.blob_vkallocator);
+        v_out.create(128, S, 24, es1, 1, opt.blob_vkallocator);
+        ff_out.create(ff_dim_, H, qkv.elemsize, ep, opt.blob_vkallocator);
+        if (q_out.empty() || k_out.empty() || v_out.empty() || ff_out.empty())
+            return -100;
+
+        {
+            const ncnn::Pipeline* pipe = (ep == 4) ? pipe_qkv_p4_ : pipe_qkv_p1_;
+            std::vector<ncnn::VkMat> bindings = { qkv, cos_m, sin_m, q_gamma_vk_, k_gamma_vk_, q_out, k_out, v_out };
+            std::vector<ncnn::vk_constant_type> constants(6);
+            constants[0].i = H;
+            constants[1].i = qkv.w;
+            constants[2].i = (int)q_out.cstep;
+            constants[3].i = (int)k_out.cstep;
+            constants[4].i = (int)v_out.cstep;
+            constants[5].f = eps_;
+
+            ncnn::VkMat dispatcher;
+            dispatcher.w = 24 * 64;
+            dispatcher.h = H;
+            dispatcher.c = 1;
+            cmd.record_pipeline(pipe, bindings, constants, dispatcher);
+        }
+        {
+            const ncnn::Pipeline* pipe = (ep == 4) ? pipe_swiglu_p4_ : pipe_swiglu_p1_;
+            std::vector<ncnn::VkMat> bindings = { qkv, ff_out };
+            std::vector<ncnn::vk_constant_type> constants(3);
+            constants[0].i = H;
+            constants[1].i = qkv.w;
+            constants[2].i = ff_dim_;
+
+            ncnn::VkMat dispatcher;
+            dispatcher.w = ff_dim_;
+            dispatcher.h = H;
+            dispatcher.c = 1;
+            cmd.record_pipeline(pipe, bindings, constants, dispatcher);
+        }
+        return 0;
+    }
+#endif
+
+private:
+    float eps_ = 1e-6f;
+    int ff_dim_ = 9216;
+    ncnn::Mat q_gamma_;
+    ncnn::Mat k_gamma_;
+#if NCNN_VULKAN
+    ncnn::VkMat q_gamma_vk_;
+    ncnn::VkMat k_gamma_vk_;
+    ncnn::Pipeline* pipe_qkv_p4_ = nullptr;
+    ncnn::Pipeline* pipe_qkv_p1_ = nullptr;
+    ncnn::Pipeline* pipe_swiglu_p4_ = nullptr;
+    ncnn::Pipeline* pipe_swiglu_p1_ = nullptr;
+#endif
+};
+
+class Flux3AttnUnpack : public ncnn::Layer {
+public:
+    Flux3AttnUnpack()
+    {
+        one_blob_only = true;
+        support_inplace = false;
+        support_vulkan = true;
+        support_vulkan_packing = false;
+        support_vulkan_any_packing = false;
+        support_packing = false;
+        support_bf16_storage = true;
+        support_fp16_storage = false;
+    }
+
+    int forward(const ncnn::Mat& bottom_blob, ncnn::Mat& top_blob, const ncnn::Option& opt) const override
+    {
+        const int S = bottom_blob.h;
+        top_blob.create(3072, S, 4u, opt.blob_allocator);
+        if (top_blob.empty()) return -100;
+        for (int r = 0; r < S; ++r)
+        {
+            float* dst = top_blob.row(r);
+            for (int h = 0; h < 24; ++h)
+                std::memcpy(dst + h * 128, bottom_blob.channel(h).row(r), 128 * sizeof(float));
+        }
+        return 0;
+    }
+
+#if NCNN_VULKAN
+    int create_pipeline(const ncnn::Option& opt) override
+    {
+        if (!opt.use_vulkan_compute || !vkdev) return 0;
+        auto build = [&](const char* src, ncnn::Pipeline*& out_p) -> bool {
+            std::vector<uint32_t> spirv;
+            if (compile_flux3_spirv_cached(src, opt, spirv) != 0 || spirv.empty())
+                return false;
+            ncnn::Pipeline* p = new ncnn::Pipeline(vkdev);
+            p->set_local_size_xyz(256, 1, 1);
+            if (p->create(spirv.data(), spirv.size() * 4, std::vector<ncnn::vk_specialization_type>()) != 0)
+            {
+                delete p;
+                return false;
+            }
+            out_p = p;
+            return true;
+        };
+        if (!build(k_flux3_attn_unpack_p4_shader, pipe_p4_) ||
+            !build(k_flux3_attn_unpack_p1_shader, pipe_p1_))
+            return -1;
+        return 0;
+    }
+
+    int destroy_pipeline(const ncnn::Option&) override
+    {
+        delete pipe_p4_; pipe_p4_ = nullptr;
+        delete pipe_p1_; pipe_p1_ = nullptr;
+        return 0;
+    }
+
+    int forward(const ncnn::VkMat& bottom_blob, ncnn::VkMat& top_blob, ncnn::VkCompute& cmd, const ncnn::Option& opt) const override
+    {
+        const int S = bottom_blob.h;
+        const bool use_p4 = opt.use_packing_layout && (S % 4 == 0);
+        const int out_ep = use_p4 ? 4 : 1;
+        const int out_h = use_p4 ? (S / 4) : S;
+        top_blob.create(3072, out_h, bottom_blob.elemsize * (size_t)out_ep, out_ep, opt.blob_vkallocator);
+        if (top_blob.empty()) return -100;
+
+        const ncnn::Pipeline* pipe = use_p4 ? pipe_p4_ : pipe_p1_;
+        std::vector<ncnn::VkMat> bindings = { bottom_blob, top_blob };
+        std::vector<ncnn::vk_constant_type> constants(2);
+        constants[0].i = out_h;
+        constants[1].i = (int)bottom_blob.cstep;
+
+        ncnn::VkMat dispatcher;
+        dispatcher.w = 3072;
+        dispatcher.h = out_h;
+        dispatcher.c = 1;
+        cmd.record_pipeline(pipe, bindings, constants, dispatcher);
+        return 0;
+    }
+#endif
+
+private:
+#if NCNN_VULKAN
+    ncnn::Pipeline* pipe_p4_ = nullptr;
+    ncnn::Pipeline* pipe_p1_ = nullptr;
+#endif
+};
+
 void register_flux3_ops(ncnn::Net& net, const Flux3SegContext* seg_ctx)
 {
     net.register_custom_layer(
@@ -983,6 +1593,18 @@ void register_flux3_ops(ncnn::Net& net, const Flux3SegContext* seg_ctx)
         "Flux3SwiGLU",
         [](void*) -> ncnn::Layer* {
             return new Flux3SwiGLU();
+        }
+    );
+    net.register_custom_layer(
+        "Flux3QkvRopeSwiGLU",
+        [](void*) -> ncnn::Layer* {
+            return new Flux3QkvRopeSwiGLU();
+        }
+    );
+    net.register_custom_layer(
+        "Flux3AttnUnpack",
+        [](void*) -> ncnn::Layer* {
+            return new Flux3AttnUnpack();
         }
     );
 }

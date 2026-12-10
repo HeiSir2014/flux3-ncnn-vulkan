@@ -1085,64 +1085,84 @@ bool Flux3Pipeline::generate(
                 p_tmod + p_etxt + p_eimg + p_econd + p_prep + p_single + p_head);
         }
 
-        // Stage 4b: Progressive Native 2K/4K Tiled Flow-Map Refinement
+        // Stage 4b: Progressive Native 2K/4K Latent Pyramid Refinement
+        // Each pyramid level upsamples at most 2x in continuous 32ch VAE latent space (1K -> 2K, or 1K -> 2K -> 4K)
+        // and runs 2 Flow-Map refinement steps {0.28, 0.13, 0.0} so even 4K has zero painterly ringing!
         if (use_progressive_hr)
         {
             const auto t_hr = Clock::now();
-            ncnn::Mat hr_lat = upsample_latents_bicubic(latents, lh, lw, hr_lh, hr_lw);
-
-            // FLUX.3 is a native Flow-Map model (target_timestep=0.0): a single jump from sigma=0.26->0.0
-            // synthesizes crisp 2K/4K micro-detail in half the time of 2-step refinement.
-            const std::vector<float> ref_sigmas = { 0.26f, 0.0f };
-            const int ref_steps = (int)ref_sigmas.size() - 1;
+            std::vector<std::pair<int, int>> pyramid;
             {
-                std::mt19937_64 rng(params.seed ^ 0x9e3779b97f4a7c15ULL);
-                std::normal_distribution<float> dist(0.0f, 1.0f);
-                const float s0 = ref_sigmas[0];
-                const float keep = 1.0f - s0;
-                float* p = hr_lat;
-                const size_t n = hr_lat.total();
-                for (size_t i = 0; i < n; ++i)
-                    p[i] = keep * p[i] + s0 * dist(rng);
+                int cur_h = lh, cur_w = lw;
+                while (cur_h < hr_lh || cur_w < hr_lw)
+                {
+                    int next_h = (cur_h * 2 < hr_lh) ? ((cur_h * 2 + 3) / 4 * 4) : hr_lh;
+                    int next_w = (cur_w * 2 < hr_lw) ? ((cur_w * 2 + 3) / 4 * 4) : hr_lw;
+                    if (next_h == cur_h && next_w == cur_w) break;
+                    pyramid.emplace_back(next_h, next_w);
+                    cur_h = next_h;
+                    cur_w = next_w;
+                }
             }
 
+            ncnn::Mat cur_lat = latents;
+            int cur_lh = lh;
+            int cur_lw = lw;
+            const std::vector<float> ref_sigmas = { 0.28f, 0.13f, 0.0f };
+            const int ref_steps = (int)ref_sigmas.size() - 1;
             std::vector<StepModulations> ref_mods;
             time_mod_.compute_all(ref_sigmas, false, ref_mods);
 
-            // Tile latent grid into 72x72 tokens (1152x1152px, divisible by 4 -> pack4) with smooth cosine overlap
-            const int tile_h = std::min(hr_lh, 72);
-            const int tile_w = std::min(hr_lw, 72);
-            const int min_ov = 12;
-            const std::vector<int> y_starts = build_tile_starts(hr_lh, tile_h, min_ov);
-            const std::vector<int> x_starts = build_tile_starts(hr_lw, tile_w, min_ov);
-
-            ncnn::Mat tile_img_cos, tile_img_sin;
-            compute_flux3_image_rope(tile_h, tile_w, 0, tile_img_cos, tile_img_sin, 0.5f);
-            ncnn::Mat tile_joint_cos = concat_rope_seq({ txt_cos, tile_img_cos });
-            ncnn::Mat tile_joint_sin = concat_rope_seq({ txt_sin, tile_img_sin });
-            const int tile_seq = tile_h * tile_w;
-
-            const float kPi = 3.14159265358979323846f;
-#if NCNN_VULKAN
-            const bool hr_gpu = use_gpu_resident;
-#else
-            const bool hr_gpu = false;
-#endif
-            for (int rs = 0; rs < ref_steps; ++rs)
+            for (size_t lvl = 0; lvl < pyramid.size(); ++lvl)
             {
-                if (cancel_requested_.load(std::memory_order_relaxed))
+                const int lvl_lh = pyramid[lvl].first;
+                const int lvl_lw = pyramid[lvl].second;
+                ncnn::Mat hr_lat = upsample_latents_bicubic(cur_lat, cur_lh, cur_lw, lvl_lh, lvl_lw);
                 {
-                    err = "cancelled";
-                    return false;
+                    std::mt19937_64 rng(params.seed ^ (0x9e3779b97f4a7c15ULL + (uint64_t)lvl * 1337ULL));
+                    std::normal_distribution<float> dist(0.0f, 1.0f);
+                    const float s0 = ref_sigmas[0];
+                    const float keep = 1.0f - s0;
+                    float* p = hr_lat;
+                    const size_t n = hr_lat.total();
+                    for (size_t i = 0; i < n; ++i)
+                        p[i] = keep * p[i] + s0 * dist(rng);
                 }
-                const StepModulations& rmod = ref_mods[rs];
-                ncnn::Mat etxt_mod = build_single_mode_table(rmod.early_txt);
-                ncnn::Mat eimg_mod = build_single_mode_table(rmod.early_img);
-                ncnn::Mat joint_mod = build_joint_mod_table(rmod.single_txt, rmod.single_img, nullptr);
 
-                ncnn::Mat vel_acc(128, hr_lh * hr_lw);
-                vel_acc.fill(0.0f);
-                std::vector<float> w_acc((size_t)hr_lh * hr_lw, 0.0f);
+                // Tile latent grid into 72x72 tokens (1152x1152px, divisible by 4 -> pack4) with smooth cosine overlap
+                const int tile_h = std::min(lvl_lh, 72);
+                const int tile_w = std::min(lvl_lw, 72);
+                const int min_ov = 12;
+                const std::vector<int> y_starts = build_tile_starts(lvl_lh, tile_h, min_ov);
+                const std::vector<int> x_starts = build_tile_starts(lvl_lw, tile_w, min_ov);
+
+                ncnn::Mat tile_img_cos, tile_img_sin;
+                compute_flux3_image_rope(tile_h, tile_w, 0, tile_img_cos, tile_img_sin, 0.5f);
+                ncnn::Mat tile_joint_cos = concat_rope_seq({ txt_cos, tile_img_cos });
+                ncnn::Mat tile_joint_sin = concat_rope_seq({ txt_sin, tile_img_sin });
+                const int tile_seq = tile_h * tile_w;
+
+                const float kPi = 3.14159265358979323846f;
+#if NCNN_VULKAN
+                const bool hr_gpu = use_gpu_resident;
+#else
+                const bool hr_gpu = false;
+#endif
+                for (int rs = 0; rs < ref_steps; ++rs)
+                {
+                    if (cancel_requested_.load(std::memory_order_relaxed))
+                    {
+                        err = "cancelled";
+                        return false;
+                    }
+                    const StepModulations& rmod = ref_mods[rs];
+                    ncnn::Mat etxt_mod = build_single_mode_table(rmod.early_txt);
+                    ncnn::Mat eimg_mod = build_single_mode_table(rmod.early_img);
+                    ncnn::Mat joint_mod = build_joint_mod_table(rmod.single_txt, rmod.single_img, nullptr);
+
+                    ncnn::Mat vel_acc(128, lvl_lh * lvl_lw);
+                    vel_acc.fill(0.0f);
+                    std::vector<float> w_acc((size_t)lvl_lh * lvl_lw, 0.0f);
 
 #if NCNN_VULKAN
                 if (hr_gpu)
@@ -1223,7 +1243,7 @@ bool Flux3Pipeline::generate(
                             ncnn::Mat tile_lat(128, tile_seq);
                             for (int r = 0; r < tile_h; ++r)
                                 for (int c = 0; c < tile_w; ++c)
-                                    std::memcpy(tile_lat.row(r * tile_w + c), hr_lat.row((y0 + r) * hr_lw + (x0 + c)), 128 * sizeof(float));
+                                    std::memcpy(tile_lat.row(r * tile_w + c), hr_lat.row((y0 + r) * lvl_lw + (x0 + c)), 128 * sizeof(float));
 
                             ncnn::VkMat h_joint_vk;
                             int txt_h_p = 0, img_h_p = 0;
@@ -1316,7 +1336,7 @@ bool Flux3Pipeline::generate(
                                     if (has_right && c >= tile_w - ov_right)
                                         wx = std::min(wx, 0.5f - 0.5f * std::cos(kPi * (tile_w - 1 - c + 0.5f) / (float)ov_right));
                                     const float w = std::max(1e-4f, wy * wx);
-                                    const int gidx = (y0 + r) * hr_lw + (x0 + c);
+                                    const int gidx = (y0 + r) * lvl_lw + (x0 + c);
                                     w_acc[gidx] += w;
                                     float* dst_v = vel_acc.row(gidx);
                                     const float* src_v = vel_t.row(r * tile_w + c);
@@ -1366,7 +1386,7 @@ bool Flux3Pipeline::generate(
                         ncnn::Mat tile_lat(128, tile_seq);
                         for (int r = 0; r < tile_h; ++r)
                             for (int c = 0; c < tile_w; ++c)
-                                std::memcpy(tile_lat.row(r * tile_w + c), hr_lat.row((y0 + r) * hr_lw + (x0 + c)), 128 * sizeof(float));
+                                std::memcpy(tile_lat.row(r * tile_w + c), hr_lat.row((y0 + r) * lvl_lw + (x0 + c)), 128 * sizeof(float));
 
                         seg_ctx_.seq_txt = 1 << 30;
                         seg_ctx_.seq_txt_img = 1 << 30;
@@ -1430,7 +1450,7 @@ bool Flux3Pipeline::generate(
                                 if (has_right && c >= tile_w - ov_right)
                                     wx = std::min(wx, 0.5f - 0.5f * std::cos(kPi * (tile_w - 1 - c + 0.5f) / (float)ov_right));
                                 const float w = std::max(1e-4f, wy * wx);
-                                const int gidx = (y0 + r) * hr_lw + (x0 + c);
+                                const int gidx = (y0 + r) * lvl_lw + (x0 + c);
                                 w_acc[gidx] += w;
                                 float* dst_v = vel_acc.row(gidx);
                                 const float* src_v = vel_t.row(r * tile_w + c);
@@ -1442,24 +1462,34 @@ bool Flux3Pipeline::generate(
                 }
                 }
 
-                for (int idx = 0; idx < hr_lh * hr_lw; ++idx)
-                {
-                    const float inv_w = 1.0f / w_acc[idx];
-                    float* vrow = vel_acc.row(idx);
-                    for (int ch = 0; ch < 128; ++ch)
-                        vrow[ch] *= inv_w;
+                    for (int idx = 0; idx < lvl_lh * lvl_lw; ++idx)
+                    {
+                        const float inv_w = 1.0f / w_acc[idx];
+                        float* vrow = vel_acc.row(idx);
+                        for (int ch = 0; ch < 128; ++ch)
+                            vrow[ch] *= inv_w;
+                    }
+                    euler_step(hr_lat, vel_acc, ref_sigmas[rs], ref_sigmas[rs + 1]);
                 }
-                euler_step(hr_lat, vel_acc, ref_sigmas[rs], ref_sigmas[rs + 1]);
+
+                if (do_prof)
+                {
+                    std::fprintf(stderr, "[PROFILE] HR pyramid L%zu (%dx%d, %zux%zu tiles x %d steps)\n",
+                        lvl + 1, lvl_lw * 16, lvl_lh * 16, x_starts.size(), y_starts.size(), ref_steps);
+                }
+                cur_lat = hr_lat;
+                cur_lh = lvl_lh;
+                cur_lw = lvl_lw;
             }
 
             if (do_prof)
             {
-                std::fprintf(stderr, "[PROFILE] HR progressive refine (%dx%d, %zux%zu tiles x %d steps): %.0fms\n",
-                    out_w, out_h, x_starts.size(), y_starts.size(), ref_steps, elapsed_ms(t_hr));
+                std::fprintf(stderr, "[PROFILE] HR pyramid total (%dx%d, %zu levels): %.0fms\n",
+                    out_w, out_h, pyramid.size(), elapsed_ms(t_hr));
             }
-            latents = hr_lat;
-            lh = hr_lh;
-            lw = hr_lw;
+            latents = cur_lat;
+            lh = cur_lh;
+            lw = cur_lw;
         }
 
         if (cfg_.low_vram)
