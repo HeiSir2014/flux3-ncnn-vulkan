@@ -604,21 +604,26 @@ bool Flux3Pipeline::generate(
         if (use_gpu_resident)
         {
             const ncnn::VulkanDevice* vkdev = early_img_.vulkan_device();
-            ncnn::VkAllocator* blob_alloc = vkdev->acquire_blob_allocator();
+            // Separate persistent loop-state allocator from transient Extractor scratch allocator
+            // so long-lived TaylorSeer/latent buffers never pin or fragment single_blocks_'s slab!
+            ncnn::VkAllocator* persist_alloc = vkdev->acquire_blob_allocator();
+            ncnn::VkAllocator* scratch_alloc = vkdev->acquire_blob_allocator();
             ncnn::VkAllocator* staging_alloc = vkdev->acquire_staging_allocator();
             struct AllocGuard {
                 const ncnn::VulkanDevice* dev;
-                ncnn::VkAllocator* blob;
+                ncnn::VkAllocator* persist;
+                ncnn::VkAllocator* scratch;
                 ncnn::VkAllocator* staging;
                 ~AllocGuard() {
-                    dev->reclaim_blob_allocator(blob);
+                    dev->reclaim_blob_allocator(persist);
+                    dev->reclaim_blob_allocator(scratch);
                     dev->reclaim_staging_allocator(staging);
                 }
-            } alloc_guard{ vkdev, blob_alloc, staging_alloc };
+            } alloc_guard{ vkdev, persist_alloc, scratch_alloc, staging_alloc };
 
             ncnn::Option opt_dit = early_img_.opt;
-            opt_dit.blob_vkallocator = blob_alloc;
-            opt_dit.workspace_vkallocator = blob_alloc;
+            opt_dit.blob_vkallocator = persist_alloc;
+            opt_dit.workspace_vkallocator = persist_alloc;
             opt_dit.staging_vkallocator = staging_alloc;
 
             ncnn::Option opt_f32 = opt_dit;
@@ -628,8 +633,8 @@ bool Flux3Pipeline::generate(
             opt_f32.use_fp16_storage = false;
 
             auto bind_allocs = [&](ncnn::Extractor& ex) {
-                ex.set_blob_vkallocator(blob_alloc);
-                ex.set_workspace_vkallocator(blob_alloc);
+                ex.set_blob_vkallocator(scratch_alloc);
+                ex.set_workspace_vkallocator(scratch_alloc);
                 ex.set_staging_vkallocator(staging_alloc);
             };
 
@@ -760,7 +765,7 @@ bool Flux3Pipeline::generate(
                     auto ts = Clock::now();
                     ncnn::VkCompute cmd(vkdev);
                     const int joint_h = h_txt_vk.h + h_img_vk.h + (has_cond ? h_cond_vk.h : 0);
-                    h_joint_vk.create(h_txt_vk.w, joint_h, h_txt_vk.elemsize, h_txt_vk.elempack, blob_alloc);
+                    h_joint_vk.create(h_txt_vk.w, joint_h, h_txt_vk.elemsize, h_txt_vk.elempack, persist_alloc);
                     if (h_joint_vk.empty())
                     {
                         err = "OOM allocating h_joint_vk";
@@ -818,9 +823,9 @@ bool Flux3Pipeline::generate(
                         if (cache_interval > 1 && step < steps - 1)
                         {
                             if (taylor_tmp_vk.empty())
-                                taylor_tmp_vk.create(out_joint_vk.w, out_joint_vk.h, out_joint_vk.elemsize, out_joint_vk.elempack, blob_alloc);
+                                taylor_tmp_vk.create(out_joint_vk.w, out_joint_vk.h, out_joint_vk.elemsize, out_joint_vk.elempack, persist_alloc);
                             if (taylor_deriv_vk.empty())
-                                taylor_deriv_vk.create(out_joint_vk.w, out_joint_vk.h, out_joint_vk.elemsize, out_joint_vk.elempack, blob_alloc);
+                                taylor_deriv_vk.create(out_joint_vk.w, out_joint_vk.h, out_joint_vk.elemsize, out_joint_vk.elempack, persist_alloc);
                             const float d_sigma = sigma_curr - last_anchor_sigma;
                             const float inv_dt_damped = (has_delta && std::fabs(d_sigma) > 1e-6f) ? (0.75f / d_sigma) : 0.0f;
                             gpu_ops_.record_taylor_update(
@@ -850,7 +855,7 @@ bool Flux3Pipeline::generate(
                     }
                     else
                     {
-                        out_joint_vk.create(h_joint_vk.w, h_joint_vk.h, h_joint_vk.elemsize, h_joint_vk.elempack, blob_alloc);
+                        out_joint_vk.create(h_joint_vk.w, h_joint_vk.h, h_joint_vk.elemsize, h_joint_vk.elempack, persist_alloc);
                         if (out_joint_vk.empty())
                         {
                             err = "OOM allocating TaylorSeer out_joint_vk";
@@ -887,7 +892,7 @@ bool Flux3Pipeline::generate(
                     auto ts = Clock::now();
                     ncnn::VkCompute cmd(vkdev);
                     ncnn::VkMat img_slice_vk;
-                    img_slice_vk.create(out_joint_vk.w, img_h_packed, out_joint_vk.elemsize, out_joint_vk.elempack, blob_alloc);
+                    img_slice_vk.create(out_joint_vk.w, img_h_packed, out_joint_vk.elemsize, out_joint_vk.elempack, persist_alloc);
                     if (img_slice_vk.empty())
                     {
                         err = "OOM allocating img_slice_vk";
