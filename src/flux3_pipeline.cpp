@@ -40,6 +40,81 @@ static ncnn::Mat concat_tokens_seq(const std::vector<ncnn::Mat>& mats)
     return out;
 }
 
+static inline float catmull_rom(float p0, float p1, float p2, float p3, float t)
+{
+    const float t2 = t * t;
+    const float t3 = t2 * t;
+    return 0.5f * (
+        (2.0f * p1) +
+        (-p0 + p2) * t +
+        (2.0f * p0 - 5.0f * p1 + 4.0f * p2 - p3) * t2 +
+        (-p0 + 3.0f * p1 - 3.0f * p2 + p3) * t3
+    );
+}
+
+static ncnn::Mat upsample_latents_bicubic(const ncnn::Mat& src, int sh, int sw, int dh, int dw)
+{
+    const int C = src.w; // 128
+    ncnn::Mat dst(C, dh * dw);
+    const float scale_y = (float)sh / (float)dh;
+    const float scale_x = (float)sw / (float)dw;
+
+    for (int y = 0; y < dh; ++y)
+    {
+        const float fy = (y + 0.5f) * scale_y - 0.5f;
+        const int iy = (int)std::floor(fy);
+        const float ty = fy - iy;
+        int ys[4];
+        for (int k = 0; k < 4; ++k)
+            ys[k] = std::max(0, std::min(sh - 1, iy - 1 + k));
+
+        for (int x = 0; x < dw; ++x)
+        {
+            const float fx = (x + 0.5f) * scale_x - 0.5f;
+            const int ix = (int)std::floor(fx);
+            const float tx = fx - ix;
+            int xs[4];
+            for (int k = 0; k < 4; ++k)
+                xs[k] = std::max(0, std::min(sw - 1, ix - 1 + k));
+
+            float* out_row = dst.row(y * dw + x);
+            for (int c = 0; c < C; ++c)
+            {
+                float col_v[4];
+                for (int ky = 0; ky < 4; ++ky)
+                {
+                    const int row_base = ys[ky] * sw;
+                    col_v[ky] = catmull_rom(
+                        src.row(row_base + xs[0])[c],
+                        src.row(row_base + xs[1])[c],
+                        src.row(row_base + xs[2])[c],
+                        src.row(row_base + xs[3])[c],
+                        tx
+                    );
+                }
+                out_row[c] = catmull_rom(col_v[0], col_v[1], col_v[2], col_v[3], ty);
+            }
+        }
+    }
+    return dst;
+}
+
+static std::vector<int> build_tile_starts(int total, int tile, int min_overlap)
+{
+    if (total <= tile)
+        return { 0 };
+    const int max_stride = std::max(4, tile - min_overlap);
+    const int n_tiles = (total - tile + max_stride - 1) / max_stride + 1;
+    std::vector<int> starts(n_tiles);
+    for (int i = 0; i < n_tiles; ++i)
+    {
+        int pos = (int)std::round((double)i * (double)(total - tile) / (double)(n_tiles - 1));
+        pos = std::max(0, std::min(total - tile, pos));
+        starts[i] = pos;
+    }
+    return starts;
+}
+
 static ncnn::Mat build_single_mode_table(const StreamMod& m)
 {
     const int dim = m.shift.w;
@@ -413,8 +488,20 @@ bool Flux3Pipeline::generate(
     out_w = std::max(64, (out_w / 16) * 16);
     out_h = std::max(64, (out_h / 16) * 16);
 
-    const int lw = out_w / 16;
-    const int lh = out_h / 16;
+    const int hr_lw = out_w / 16;
+    const int hr_lh = out_h / 16;
+    const bool use_progressive_hr = (!has_cond) && ((long long)out_w * out_h > 1024LL * 1024LL);
+
+    int lw = hr_lw;
+    int lh = hr_lh;
+    if (use_progressive_hr)
+    {
+        const double scale = std::sqrt((1024.0 * 1024.0) / ((double)out_w * (double)out_h));
+        int bw = std::max(64, ((int)(out_w * scale) / 32) * 32);
+        int bh = std::max(64, ((int)(out_h * scale) / 32) * 32);
+        lw = bw / 16;
+        lh = bh / 16;
+    }
     const int seq_img = lh * lw;
     const int seq_txt = prompt_embeds.h;
     const int seq_cond = has_cond ? cond_tokens.h : 0;
@@ -939,9 +1026,193 @@ bool Flux3Pipeline::generate(
         if (do_prof)
         {
             std::fprintf(stderr,
-                "[PROFILE] dit_load=%.0fms | 16-step compute: time_mod=%.0fms early_txt=%.0fms early_img=%.0fms early_cond=%.0fms prep=%.0fms single=%.0fms head=%.0fms (sum=%.0fms)\n",
-                dit_load_ms, p_tmod, p_etxt, p_eimg, p_econd, p_prep, p_single, p_head,
+                "[PROFILE] dit_load=%.0fms | %d-step compute: time_mod=%.0fms early_txt=%.0fms early_img=%.0fms early_cond=%.0fms prep=%.0fms single=%.0fms head=%.0fms (sum=%.0fms)\n",
+                dit_load_ms, steps, p_tmod, p_etxt, p_eimg, p_econd, p_prep, p_single, p_head,
                 p_tmod + p_etxt + p_eimg + p_econd + p_prep + p_single + p_head);
+        }
+
+        // Stage 4b: Progressive Native 2K/4K Tiled Flow-Map Refinement
+        if (use_progressive_hr)
+        {
+            const auto t_hr = Clock::now();
+            ncnn::Mat hr_lat = upsample_latents_bicubic(latents, lh, lw, hr_lh, hr_lw);
+
+            const std::vector<float> ref_sigmas = { 0.36f, 0.17f, 0.0f };
+            const int ref_steps = (int)ref_sigmas.size() - 1;
+            {
+                std::mt19937_64 rng(params.seed ^ 0x9e3779b97f4a7c15ULL);
+                std::normal_distribution<float> dist(0.0f, 1.0f);
+                const float s0 = ref_sigmas[0];
+                const float keep = 1.0f - s0;
+                float* p = hr_lat;
+                const size_t n = hr_lat.total();
+                for (size_t i = 0; i < n; ++i)
+                    p[i] = keep * p[i] + s0 * dist(rng);
+            }
+
+            std::vector<StepModulations> ref_mods;
+            time_mod_.compute_all(ref_sigmas, false, ref_mods);
+
+            // Tile latent grid into 72x72 tokens (1152x1152px, divisible by 4 -> pack4) with smooth cosine overlap
+            const int tile_h = std::min(hr_lh, 72);
+            const int tile_w = std::min(hr_lw, 72);
+            const int min_ov = 12;
+            const std::vector<int> y_starts = build_tile_starts(hr_lh, tile_h, min_ov);
+            const std::vector<int> x_starts = build_tile_starts(hr_lw, tile_w, min_ov);
+
+            ncnn::Mat tile_img_cos, tile_img_sin;
+            compute_flux3_image_rope(tile_h, tile_w, 0, tile_img_cos, tile_img_sin, 0.5f);
+            ncnn::Mat tile_joint_cos = concat_rope_seq({ txt_cos, tile_img_cos });
+            ncnn::Mat tile_joint_sin = concat_rope_seq({ txt_sin, tile_img_sin });
+            const int tile_seq = tile_h * tile_w;
+
+            const float kPi = 3.14159265358979323846f;
+            for (int rs = 0; rs < ref_steps; ++rs)
+            {
+                if (cancel_requested_.load(std::memory_order_relaxed))
+                {
+                    err = "cancelled";
+                    return false;
+                }
+                const StepModulations& rmod = ref_mods[rs];
+
+                // Compute early_txt ONCE per refine step (shared by all tiles!)
+                seg_ctx_.seq_txt = 1 << 30;
+                seg_ctx_.seq_txt_img = 1 << 30;
+                ncnn::Mat h_txt_ref;
+                {
+                    ncnn::Mat etxt_mod = build_single_mode_table(rmod.early_txt);
+                    ncnn::Extractor ex = early_txt_.create_extractor();
+                    if (ex.input("in0", prompt_embeds) != 0 ||
+                        ex.input("mod_table", etxt_mod) != 0 ||
+                        ex.input("cos", txt_cos) != 0 ||
+                        ex.input("sin", txt_sin) != 0 ||
+                        ex.extract("out0", h_txt_ref) != 0)
+                    {
+                        err = "HR refine early_txt failed";
+                        return false;
+                    }
+                }
+
+                ncnn::Mat eimg_mod = build_single_mode_table(rmod.early_img);
+                ncnn::Mat joint_mod = build_joint_mod_table(rmod.single_txt, rmod.single_img, nullptr);
+
+                ncnn::Mat vel_acc(128, hr_lh * hr_lw);
+                vel_acc.fill(0.0f);
+                std::vector<float> w_acc((size_t)hr_lh * hr_lw, 0.0f);
+
+                for (size_t yi = 0; yi < y_starts.size(); ++yi)
+                {
+                    const int y0 = y_starts[yi];
+                    const bool has_top = (yi > 0);
+                    const bool has_bot = (yi + 1 < y_starts.size());
+                    const int ov_top = has_top ? std::max(1, y_starts[yi - 1] + tile_h - y0) : 0;
+                    const int ov_bot = has_bot ? std::max(1, y0 + tile_h - y_starts[yi + 1]) : 0;
+
+                    for (size_t xi = 0; xi < x_starts.size(); ++xi)
+                    {
+                        const int x0 = x_starts[xi];
+                        const bool has_left = (xi > 0);
+                        const bool has_right = (xi + 1 < x_starts.size());
+                        const int ov_left = has_left ? std::max(1, x_starts[xi - 1] + tile_w - x0) : 0;
+                        const int ov_right = has_right ? std::max(1, x0 + tile_w - x_starts[xi + 1]) : 0;
+
+                        ncnn::Mat tile_lat(128, tile_seq);
+                        for (int r = 0; r < tile_h; ++r)
+                            for (int c = 0; c < tile_w; ++c)
+                                std::memcpy(tile_lat.row(r * tile_w + c), hr_lat.row((y0 + r) * hr_lw + (x0 + c)), 128 * sizeof(float));
+
+                        seg_ctx_.seq_txt = 1 << 30;
+                        seg_ctx_.seq_txt_img = 1 << 30;
+                        ncnn::Mat h_img_t;
+                        {
+                            ncnn::Extractor ex = early_img_.create_extractor();
+                            if (ex.input("in0", tile_lat) != 0 ||
+                                ex.input("mod_table", eimg_mod) != 0 ||
+                                ex.input("cos", tile_img_cos) != 0 ||
+                                ex.input("sin", tile_img_sin) != 0 ||
+                                ex.extract("out0", h_img_t) != 0)
+                            {
+                                err = "HR refine early_img failed";
+                                return false;
+                            }
+                        }
+
+                        ncnn::Mat h_joint_t = concat_tokens_seq({ h_txt_ref, h_img_t });
+                        seg_ctx_.seq_txt = seq_txt;
+                        seg_ctx_.seq_txt_img = seq_txt + tile_seq;
+                        ncnn::Mat out_joint_t;
+                        {
+                            ncnn::Extractor ex = single_blocks_.create_extractor();
+                            if (ex.input("in0", h_joint_t) != 0 ||
+                                ex.input("mod_table", joint_mod) != 0 ||
+                                ex.input("cos", tile_joint_cos) != 0 ||
+                                ex.input("sin", tile_joint_sin) != 0 ||
+                                ex.extract("out0", out_joint_t) != 0)
+                            {
+                                err = "HR refine single_blocks failed";
+                                return false;
+                            }
+                        }
+
+                        ncnn::Mat img_slice_t = out_joint_t.row_range(seq_txt, tile_seq);
+                        ncnn::Mat vel_t;
+                        {
+                            ncnn::Extractor ex = out_head_.create_extractor();
+                            if (ex.input("in0", img_slice_t) != 0 ||
+                                ex.input("out_scale1", rmod.out_scale1) != 0 ||
+                                ex.input("out_shift", rmod.out_shift) != 0 ||
+                                ex.extract("out0", vel_t) != 0)
+                            {
+                                err = "HR refine out_head failed";
+                                return false;
+                            }
+                        }
+
+                        for (int r = 0; r < tile_h; ++r)
+                        {
+                            float wy = 1.0f;
+                            if (has_top && r < ov_top)
+                                wy = std::min(wy, 0.5f - 0.5f * std::cos(kPi * (r + 0.5f) / (float)ov_top));
+                            if (has_bot && r >= tile_h - ov_bot)
+                                wy = std::min(wy, 0.5f - 0.5f * std::cos(kPi * (tile_h - 1 - r + 0.5f) / (float)ov_bot));
+                            for (int c = 0; c < tile_w; ++c)
+                            {
+                                float wx = 1.0f;
+                                if (has_left && c < ov_left)
+                                    wx = std::min(wx, 0.5f - 0.5f * std::cos(kPi * (c + 0.5f) / (float)ov_left));
+                                if (has_right && c >= tile_w - ov_right)
+                                    wx = std::min(wx, 0.5f - 0.5f * std::cos(kPi * (tile_w - 1 - c + 0.5f) / (float)ov_right));
+                                const float w = std::max(1e-4f, wy * wx);
+                                const int gidx = (y0 + r) * hr_lw + (x0 + c);
+                                w_acc[gidx] += w;
+                                float* dst_v = vel_acc.row(gidx);
+                                const float* src_v = vel_t.row(r * tile_w + c);
+                                for (int ch = 0; ch < 128; ++ch)
+                                    dst_v[ch] += w * src_v[ch];
+                            }
+                        }
+                    }
+                }
+
+                for (int idx = 0; idx < hr_lh * hr_lw; ++idx)
+                {
+                    const float inv_w = 1.0f / w_acc[idx];
+                    float* vrow = vel_acc.row(idx);
+                    for (int ch = 0; ch < 128; ++ch)
+                        vrow[ch] *= inv_w;
+                }
+                euler_step(hr_lat, vel_acc, ref_sigmas[rs], ref_sigmas[rs + 1]);
+            }
+
+            if (do_prof)
+            {
+                std::fprintf(stderr, "[PROFILE] HR progressive refine (%dx%d, %zux%zu tiles x %d steps): %.0fms\n",
+                    out_w, out_h, x_starts.size(), y_starts.size(), ref_steps, elapsed_ms(t_hr));
+            }
+            latents = hr_lat;
+            lh = hr_lh;
+            lw = hr_lw;
         }
 
         if (cfg_.low_vram)
