@@ -1610,22 +1610,23 @@ layout (push_constant) uniform parameter
     int K;
 } p;
 
-shared uint A_tile[64 * 20];
-shared uint B_tile[128 * 20];
+shared uint A_tile[2][64 * 20];
+shared uint B_tile[2][128 * 20];
 shared int C_scratch[4 * 256];
 
-void unpack_q4_to_i8x8(uint word, int ss, out uint lo, out uint hi)
+// Bit-exact 2-lane SWAR Q4->INT8 unpack for all ss in [0..16]:
+//   u = q * ss + (128 - 8 * ss) in [0..240] (unsigned, zero borrow/overflow across 16-bit lane boundary)
+//   (u ^ 0x80) == int8_t((q - 8) * ss)
+void unpack_q4_to_i8x8(uint word, uint ss_u, uint bias2, out uint lo, out uint hi)
 {
-    int v0 = (int(word & 0xFu) - 8) * ss;
-    int v1 = (int((word >> 4) & 0xFu) - 8) * ss;
-    int v2 = (int((word >> 8) & 0xFu) - 8) * ss;
-    int v3 = (int((word >> 12) & 0xFu) - 8) * ss;
-    int v4 = (int((word >> 16) & 0xFu) - 8) * ss;
-    int v5 = (int((word >> 20) & 0xFu) - 8) * ss;
-    int v6 = (int((word >> 24) & 0xFu) - 8) * ss;
-    int v7 = (int((word >> 28) & 0xFu) - 8) * ss;
-    lo = (uint(v0) & 0xFFu) | ((uint(v1) & 0xFFu) << 8) | ((uint(v2) & 0xFFu) << 16) | ((uint(v3) & 0xFFu) << 24);
-    hi = (uint(v4) & 0xFFu) | ((uint(v5) & 0xFFu) << 8) | ((uint(v6) & 0xFFu) << 16) | ((uint(v7) & 0xFFu) << 24);
+    const uint e02 = ((word & 0xFu) | ((word & 0xF00u) << 8)) * ss_u + bias2;
+    const uint e13 = (((word >> 4) & 0xFu) | ((word & 0xF000u) << 4)) * ss_u + bias2;
+    lo = (e02 | (e13 << 8)) ^ 0x80808080u;
+
+    const uint w_hi = word >> 16;
+    const uint e46 = ((w_hi & 0xFu) | ((w_hi & 0xF00u) << 8)) * ss_u + bias2;
+    const uint e57 = (((w_hi >> 4) & 0xFu) | ((w_hi & 0xF000u) << 4)) * ss_u + bias2;
+    hi = (e46 | (e57 << 8)) ^ 0x80808080u;
 }
 
 void main()
@@ -1636,8 +1637,21 @@ void main()
     const int sg_m = sg_id >> 1;
     const int sg_n = sg_id & 1;
 
-    const int block_n = int(gl_WorkGroupID.x) * 128;
-    const int block_m = int(gl_WorkGroupID.y) * 64;
+    // L2-cache tile swizzling: group 8 M-tiles per N-column so co-scheduled SMs reuse B weights in L2
+    const int num_m = int(gl_NumWorkGroups.y);
+    const int num_n = int(gl_NumWorkGroups.x);
+    const int linear_id = int(gl_WorkGroupID.y) * num_n + int(gl_WorkGroupID.x);
+    const int GROUP_M = 8;
+    const int group_size = GROUP_M * num_n;
+    const int group_id = linear_id / group_size;
+    const int first_m = group_id * GROUP_M;
+    const int cur_group_m = min(num_m - first_m, GROUP_M);
+    const int rem = linear_id - group_id * group_size;
+    const int tile_m = first_m + (rem % cur_group_m);
+    const int tile_n = rem / cur_group_m;
+
+    const int block_n = tile_n * 128;
+    const int block_m = tile_m * 64;
 
     coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc00 = coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
     coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc01 = coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
@@ -1651,66 +1665,109 @@ void main()
     const int k_v4_stride = p.K >> 4;
     const int groups_per_row = p.K >> 5;
 
+    // Precompute thread load indices once outside K-loop
+    const int a_row0 = tid >> 2;
+    const int a_vcol0 = tid & 3;
+    const int a_gm0 = block_m + a_row0;
+    const int a_dst0 = a_row0 * 20 + (a_vcol0 << 2);
+
+    const int a_row1 = (tid + 128) >> 2;
+    const int a_vcol1 = (tid + 128) & 3;
+    const int a_gm1 = block_m + a_row1;
+    const int a_dst1 = a_row1 * 20 + (a_vcol1 << 2);
+
+    const int b_row0 = tid >> 1;
+    const int b_gloc0 = tid & 1;
+    const int b_gn0 = block_n + b_row0;
+    const int b_dst0 = b_row0 * 20 + (b_gloc0 << 3);
+
+    const int b_row1 = (tid + 128) >> 1;
+    const int b_gloc1 = (tid + 128) & 1;
+    const int b_gn1 = block_n + b_row1;
+    const int b_dst1 = b_row1 * 20 + (b_gloc1 << 3);
+
+    // Prologue: load tile k=0 into buffer 0
+    {
+        const uvec4 av0 = (a_gm0 < p.M) ? act_i8_data[a_gm0 * k_v4_stride + a_vcol0] : uvec4(0u);
+        const uvec4 av1 = (a_gm1 < p.M) ? act_i8_data[a_gm1 * k_v4_stride + a_vcol1] : uvec4(0u);
+        A_tile[0][a_dst0 + 0] = av0.x; A_tile[0][a_dst0 + 1] = av0.y; A_tile[0][a_dst0 + 2] = av0.z; A_tile[0][a_dst0 + 3] = av0.w;
+        A_tile[0][a_dst1 + 0] = av1.x; A_tile[0][a_dst1 + 1] = av1.y; A_tile[0][a_dst1 + 2] = av1.z; A_tile[0][a_dst1 + 3] = av1.w;
+
+        if (b_gn0 < p.N)
+        {
+            const int g_idx = b_gn0 * groups_per_row + b_gloc0;
+            const uvec4 qv = qdata_data[g_idx];
+            const uint ss_u = (sub_scales_data[g_idx >> 2] >> ((g_idx & 3) * 8)) & 0xFFu;
+            const uint bias2 = (128u - 8u * ss_u) * 0x00010001u;
+            uint lo0, hi0, lo1, hi1, lo2, hi2, lo3, hi3;
+            unpack_q4_to_i8x8(qv.x, ss_u, bias2, lo0, hi0);
+            unpack_q4_to_i8x8(qv.y, ss_u, bias2, lo1, hi1);
+            unpack_q4_to_i8x8(qv.z, ss_u, bias2, lo2, hi2);
+            unpack_q4_to_i8x8(qv.w, ss_u, bias2, lo3, hi3);
+            B_tile[0][b_dst0 + 0] = lo0; B_tile[0][b_dst0 + 1] = hi0;
+            B_tile[0][b_dst0 + 2] = lo1; B_tile[0][b_dst0 + 3] = hi1;
+            B_tile[0][b_dst0 + 4] = lo2; B_tile[0][b_dst0 + 5] = hi2;
+            B_tile[0][b_dst0 + 6] = lo3; B_tile[0][b_dst0 + 7] = hi3;
+        }
+        else
+        {
+            for (int z = 0; z < 8; z++) B_tile[0][b_dst0 + z] = 0u;
+        }
+        if (b_gn1 < p.N)
+        {
+            const int g_idx = b_gn1 * groups_per_row + b_gloc1;
+            const uvec4 qv = qdata_data[g_idx];
+            const uint ss_u = (sub_scales_data[g_idx >> 2] >> ((g_idx & 3) * 8)) & 0xFFu;
+            const uint bias2 = (128u - 8u * ss_u) * 0x00010001u;
+            uint lo0, hi0, lo1, hi1, lo2, hi2, lo3, hi3;
+            unpack_q4_to_i8x8(qv.x, ss_u, bias2, lo0, hi0);
+            unpack_q4_to_i8x8(qv.y, ss_u, bias2, lo1, hi1);
+            unpack_q4_to_i8x8(qv.z, ss_u, bias2, lo2, hi2);
+            unpack_q4_to_i8x8(qv.w, ss_u, bias2, lo3, hi3);
+            B_tile[0][b_dst1 + 0] = lo0; B_tile[0][b_dst1 + 1] = hi0;
+            B_tile[0][b_dst1 + 2] = lo1; B_tile[0][b_dst1 + 3] = hi1;
+            B_tile[0][b_dst1 + 4] = lo2; B_tile[0][b_dst1 + 5] = hi2;
+            B_tile[0][b_dst1 + 6] = lo3; B_tile[0][b_dst1 + 7] = hi3;
+        }
+        else
+        {
+            for (int z = 0; z < 8; z++) B_tile[0][b_dst1 + z] = 0u;
+        }
+    }
+    barrier();
+
+    int buf = 0;
     for (int k_base = 0; k_base < p.K; k_base += 64)
     {
-        const int k_v4_base = k_base >> 4;
-        const int g_base = k_base >> 5;
+        const int next_k = k_base + 64;
+        const bool has_next = (next_k < p.K);
+        const int nbuf = 1 - buf;
 
-        for (int i = 0; i < 2; i++)
+        // Issue next-tile global memory loads into registers BEFORE Tensor Core MMA to hide DRAM latency
+        uvec4 nav0 = uvec4(0u), nav1 = uvec4(0u);
+        uvec4 nqv0 = uvec4(0u), nqv1 = uvec4(0u);
+        uint nss0 = 0u, nss1 = 0u;
+        if (has_next)
         {
-            const int idx = tid + i * 128;
-            const int row = idx >> 2;
-            const int vcol = idx & 3;
-            const int gm = block_m + row;
-            const int dst = row * 20 + (vcol << 2);
-            const uvec4 v = (gm < p.M) ? act_i8_data[gm * k_v4_stride + k_v4_base + vcol] : uvec4(0u);
-            A_tile[dst + 0] = v.x;
-            A_tile[dst + 1] = v.y;
-            A_tile[dst + 2] = v.z;
-            A_tile[dst + 3] = v.w;
-        }
-
-        for (int i = 0; i < 2; i++)
-        {
-            const int idx = tid + i * 128;
-            const int row = idx >> 1;
-            const int gloc = idx & 1;
-            const int gn = block_n + row;
-            const int dst = row * 20 + (gloc << 3);
-            if (gn < p.N)
+            const int nk_v4 = next_k >> 4;
+            const int ng_base = next_k >> 5;
+            if (a_gm0 < p.M) nav0 = act_i8_data[a_gm0 * k_v4_stride + nk_v4 + a_vcol0];
+            if (a_gm1 < p.M) nav1 = act_i8_data[a_gm1 * k_v4_stride + nk_v4 + a_vcol1];
+            if (b_gn0 < p.N)
             {
-                const int g_idx = gn * groups_per_row + g_base + gloc;
-                const uvec4 qv = qdata_data[g_idx];
-                const int ss = int((sub_scales_data[g_idx >> 2] >> ((g_idx & 3) * 8)) & 0xFFu);
-                uint lo0, hi0, lo1, hi1, lo2, hi2, lo3, hi3;
-                unpack_q4_to_i8x8(qv.x, ss, lo0, hi0);
-                unpack_q4_to_i8x8(qv.y, ss, lo1, hi1);
-                unpack_q4_to_i8x8(qv.z, ss, lo2, hi2);
-                unpack_q4_to_i8x8(qv.w, ss, lo3, hi3);
-                B_tile[dst + 0] = lo0;
-                B_tile[dst + 1] = hi0;
-                B_tile[dst + 2] = lo1;
-                B_tile[dst + 3] = hi1;
-                B_tile[dst + 4] = lo2;
-                B_tile[dst + 5] = hi2;
-                B_tile[dst + 6] = lo3;
-                B_tile[dst + 7] = hi3;
+                const int g_idx = b_gn0 * groups_per_row + ng_base + b_gloc0;
+                nqv0 = qdata_data[g_idx];
+                nss0 = (sub_scales_data[g_idx >> 2] >> ((g_idx & 3) * 8)) & 0xFFu;
             }
-            else
+            if (b_gn1 < p.N)
             {
-                B_tile[dst + 0] = 0u;
-                B_tile[dst + 1] = 0u;
-                B_tile[dst + 2] = 0u;
-                B_tile[dst + 3] = 0u;
-                B_tile[dst + 4] = 0u;
-                B_tile[dst + 5] = 0u;
-                B_tile[dst + 6] = 0u;
-                B_tile[dst + 7] = 0u;
+                const int g_idx = b_gn1 * groups_per_row + ng_base + b_gloc1;
+                nqv1 = qdata_data[g_idx];
+                nss1 = (sub_scales_data[g_idx >> 2] >> ((g_idx & 3) * 8)) & 0xFFu;
             }
         }
 
-        barrier();
-
+        // Compute 16 INT8 16x16x32 Tensor Core MMAs on current buffer `buf`
         for (int ks = 0; ks < 2; ks++)
         {
             const int k_off = ks * 8;
@@ -1721,12 +1778,12 @@ void main()
             coopmat<int8_t, gl_ScopeSubgroup, 32, 16, gl_MatrixUseB> b2;
             coopmat<int8_t, gl_ScopeSubgroup, 32, 16, gl_MatrixUseB> b3;
 
-            coopMatLoad(a0, A_tile, (sg_m * 32 + 0)  * 20 + k_off, 20, gl_CooperativeMatrixLayoutRowMajor);
-            coopMatLoad(a1, A_tile, (sg_m * 32 + 16) * 20 + k_off, 20, gl_CooperativeMatrixLayoutRowMajor);
-            coopMatLoad(b0, B_tile, (sg_n * 64 + 0)  * 20 + k_off, 20, gl_CooperativeMatrixLayoutColumnMajor);
-            coopMatLoad(b1, B_tile, (sg_n * 64 + 16) * 20 + k_off, 20, gl_CooperativeMatrixLayoutColumnMajor);
-            coopMatLoad(b2, B_tile, (sg_n * 64 + 32) * 20 + k_off, 20, gl_CooperativeMatrixLayoutColumnMajor);
-            coopMatLoad(b3, B_tile, (sg_n * 64 + 48) * 20 + k_off, 20, gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(a0, A_tile[buf], (sg_m * 32 + 0)  * 20 + k_off, 20, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(a1, A_tile[buf], (sg_m * 32 + 16) * 20 + k_off, 20, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(b0, B_tile[buf], (sg_n * 64 + 0)  * 20 + k_off, 20, gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(b1, B_tile[buf], (sg_n * 64 + 16) * 20 + k_off, 20, gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(b2, B_tile[buf], (sg_n * 64 + 32) * 20 + k_off, 20, gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(b3, B_tile[buf], (sg_n * 64 + 48) * 20 + k_off, 20, gl_CooperativeMatrixLayoutColumnMajor);
 
             acc00 = coopMatMulAdd(a0, b0, acc00);
             acc01 = coopMatMulAdd(a0, b1, acc01);
@@ -1738,7 +1795,49 @@ void main()
             acc13 = coopMatMulAdd(a1, b3, acc13);
         }
 
-        barrier();
+        // Unpack prefetched registers into alternate buffer `nbuf` + single barrier
+        if (has_next)
+        {
+            A_tile[nbuf][a_dst0 + 0] = nav0.x; A_tile[nbuf][a_dst0 + 1] = nav0.y; A_tile[nbuf][a_dst0 + 2] = nav0.z; A_tile[nbuf][a_dst0 + 3] = nav0.w;
+            A_tile[nbuf][a_dst1 + 0] = nav1.x; A_tile[nbuf][a_dst1 + 1] = nav1.y; A_tile[nbuf][a_dst1 + 2] = nav1.z; A_tile[nbuf][a_dst1 + 3] = nav1.w;
+
+            if (b_gn0 < p.N)
+            {
+                const uint bias2 = (128u - 8u * nss0) * 0x00010001u;
+                uint lo0, hi0, lo1, hi1, lo2, hi2, lo3, hi3;
+                unpack_q4_to_i8x8(nqv0.x, nss0, bias2, lo0, hi0);
+                unpack_q4_to_i8x8(nqv0.y, nss0, bias2, lo1, hi1);
+                unpack_q4_to_i8x8(nqv0.z, nss0, bias2, lo2, hi2);
+                unpack_q4_to_i8x8(nqv0.w, nss0, bias2, lo3, hi3);
+                B_tile[nbuf][b_dst0 + 0] = lo0; B_tile[nbuf][b_dst0 + 1] = hi0;
+                B_tile[nbuf][b_dst0 + 2] = lo1; B_tile[nbuf][b_dst0 + 3] = hi1;
+                B_tile[nbuf][b_dst0 + 4] = lo2; B_tile[nbuf][b_dst0 + 5] = hi2;
+                B_tile[nbuf][b_dst0 + 6] = lo3; B_tile[nbuf][b_dst0 + 7] = hi3;
+            }
+            else
+            {
+                for (int z = 0; z < 8; z++) B_tile[nbuf][b_dst0 + z] = 0u;
+            }
+            if (b_gn1 < p.N)
+            {
+                const uint bias2 = (128u - 8u * nss1) * 0x00010001u;
+                uint lo0, hi0, lo1, hi1, lo2, hi2, lo3, hi3;
+                unpack_q4_to_i8x8(nqv1.x, nss1, bias2, lo0, hi0);
+                unpack_q4_to_i8x8(nqv1.y, nss1, bias2, lo1, hi1);
+                unpack_q4_to_i8x8(nqv1.z, nss1, bias2, lo2, hi2);
+                unpack_q4_to_i8x8(nqv1.w, nss1, bias2, lo3, hi3);
+                B_tile[nbuf][b_dst1 + 0] = lo0; B_tile[nbuf][b_dst1 + 1] = hi0;
+                B_tile[nbuf][b_dst1 + 2] = lo1; B_tile[nbuf][b_dst1 + 3] = hi1;
+                B_tile[nbuf][b_dst1 + 4] = lo2; B_tile[nbuf][b_dst1 + 5] = hi2;
+                B_tile[nbuf][b_dst1 + 6] = lo3; B_tile[nbuf][b_dst1 + 7] = hi3;
+            }
+            else
+            {
+                for (int z = 0; z < 8; z++) B_tile[nbuf][b_dst1 + z] = 0u;
+            }
+            barrier();
+            buf = nbuf;
+        }
     }
 
     const int sg_base = sg_id * 256;
