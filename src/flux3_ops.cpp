@@ -86,6 +86,106 @@ void main()
 }
 )GLSL";
 
+static const char* k_flux3_adaln_pack4_shader = R"GLSL(
+#version 450
+
+layout (binding = 0) readonly buffer x_blob { sfpvec4 x_data[]; };
+layout (binding = 1) readonly buffer mod_blob { sfp mod_data[]; };
+layout (binding = 2) writeonly buffer y_blob { sfpvec4 y_data[]; };
+
+layout (push_constant) uniform parameter
+{
+    int D;
+    int S4;
+    int seq_txt;
+    int seq_txt_img;
+    float eps;
+} p;
+
+shared vec4 s_buf[256];
+
+void main()
+{
+    const int r4 = int(gl_WorkGroupID.x);
+    const int tid = int(gl_LocalInvocationID.x);
+    if (r4 >= p.S4)
+        return;
+
+    const int row_base = r4 * p.D;
+
+    vec4 sum = vec4(0.0);
+    for (int c = tid; c < p.D; c += 256)
+        sum += vec4(buffer_ld4(x_data, row_base + c));
+    s_buf[tid] = sum;
+    barrier();
+    for (int stride = 128; stride > 0; stride >>= 1)
+    {
+        if (tid < stride)
+            s_buf[tid] += s_buf[tid + stride];
+        barrier();
+    }
+    const vec4 mean = s_buf[0] / float(p.D);
+    barrier();
+
+    vec4 vsum = vec4(0.0);
+    for (int c = tid; c < p.D; c += 256)
+    {
+        vec4 d = vec4(buffer_ld4(x_data, row_base + c)) - mean;
+        vsum += d * d;
+    }
+    s_buf[tid] = vsum;
+    barrier();
+    for (int stride = 128; stride > 0; stride >>= 1)
+    {
+        if (tid < stride)
+            s_buf[tid] += s_buf[tid + stride];
+        barrier();
+    }
+    const vec4 inv_std = inversesqrt(s_buf[0] / float(p.D) + vec4(p.eps));
+
+    const int r0 = r4 * 4;
+    const int m0 = (r0 + 0 < p.seq_txt) ? 0 : ((r0 + 0 < p.seq_txt_img) ? 1 : 2);
+    const int m3 = (r0 + 3 < p.seq_txt) ? 0 : ((r0 + 3 < p.seq_txt_img) ? 1 : 2);
+
+    if (m0 == m3)
+    {
+        const int sh_base = (m0 * 3 + 0) * p.D;
+        const int sc_base = (m0 * 3 + 1) * p.D;
+        for (int c = tid; c < p.D; c += 256)
+        {
+            vec4 x = vec4(buffer_ld4(x_data, row_base + c));
+            float sh = float(buffer_ld1(mod_data, sh_base + c));
+            float sc1 = float(buffer_ld1(mod_data, sc_base + c));
+            vec4 y = ((x - mean) * inv_std) * sc1 + sh;
+            buffer_st4(y_data, row_base + c, afpvec4(y));
+        }
+    }
+    else
+    {
+        const int m1 = (r0 + 1 < p.seq_txt) ? 0 : ((r0 + 1 < p.seq_txt_img) ? 1 : 2);
+        const int m2 = (r0 + 2 < p.seq_txt) ? 0 : ((r0 + 2 < p.seq_txt_img) ? 1 : 2);
+        for (int c = tid; c < p.D; c += 256)
+        {
+            vec4 x = vec4(buffer_ld4(x_data, row_base + c));
+            vec4 sh = vec4(
+                float(buffer_ld1(mod_data, (m0 * 3 + 0) * p.D + c)),
+                float(buffer_ld1(mod_data, (m1 * 3 + 0) * p.D + c)),
+                float(buffer_ld1(mod_data, (m2 * 3 + 0) * p.D + c)),
+                float(buffer_ld1(mod_data, (m3 * 3 + 0) * p.D + c))
+            );
+            vec4 sc1 = vec4(
+                float(buffer_ld1(mod_data, (m0 * 3 + 1) * p.D + c)),
+                float(buffer_ld1(mod_data, (m1 * 3 + 1) * p.D + c)),
+                float(buffer_ld1(mod_data, (m2 * 3 + 1) * p.D + c)),
+                float(buffer_ld1(mod_data, (m3 * 3 + 1) * p.D + c))
+            );
+            vec4 y = ((x - mean) * inv_std) * sc1 + sh;
+            buffer_st4(y_data, row_base + c, afpvec4(y));
+        }
+    }
+}
+)GLSL";
+
 static const char* k_flux3_gate_add_shader = R"GLSL(
 #version 450
 
@@ -120,6 +220,58 @@ void main()
 }
 )GLSL";
 
+static const char* k_flux3_gate_add_pack4_shader = R"GLSL(
+#version 450
+
+layout (binding = 0) readonly buffer x_blob { sfpvec4 x_data[]; };
+layout (binding = 1) readonly buffer attn_blob { sfpvec4 attn_data[]; };
+layout (binding = 2) readonly buffer ff_blob { sfpvec4 ff_data[]; };
+layout (binding = 3) readonly buffer mod_blob { sfp mod_data[]; };
+layout (binding = 4) writeonly buffer y_blob { sfpvec4 y_data[]; };
+
+layout (push_constant) uniform parameter
+{
+    int D;
+    int S4;
+    int seq_txt;
+    int seq_txt_img;
+} p;
+
+void main()
+{
+    const int c = int(gl_GlobalInvocationID.x);
+    const int r4 = int(gl_GlobalInvocationID.y);
+    if (c >= p.D || r4 >= p.S4)
+        return;
+
+    const int idx = r4 * p.D + c;
+    const vec4 x = vec4(buffer_ld4(x_data, idx));
+    const vec4 a = vec4(buffer_ld4(attn_data, idx));
+    const vec4 f = vec4(buffer_ld4(ff_data, idx));
+
+    const int r0 = r4 * 4;
+    const int m0 = (r0 + 0 < p.seq_txt) ? 0 : ((r0 + 0 < p.seq_txt_img) ? 1 : 2);
+    const int m3 = (r0 + 3 < p.seq_txt) ? 0 : ((r0 + 3 < p.seq_txt_img) ? 1 : 2);
+    if (m0 == m3)
+    {
+        const float g = float(buffer_ld1(mod_data, (m0 * 3 + 2) * p.D + c));
+        buffer_st4(y_data, idx, afpvec4(x + g * (a + f)));
+    }
+    else
+    {
+        const int m1 = (r0 + 1 < p.seq_txt) ? 0 : ((r0 + 1 < p.seq_txt_img) ? 1 : 2);
+        const int m2 = (r0 + 2 < p.seq_txt) ? 0 : ((r0 + 2 < p.seq_txt_img) ? 1 : 2);
+        const vec4 g = vec4(
+            float(buffer_ld1(mod_data, (m0 * 3 + 2) * p.D + c)),
+            float(buffer_ld1(mod_data, (m1 * 3 + 2) * p.D + c)),
+            float(buffer_ld1(mod_data, (m2 * 3 + 2) * p.D + c)),
+            float(buffer_ld1(mod_data, (m3 * 3 + 2) * p.D + c))
+        );
+        buffer_st4(y_data, idx, afpvec4(x + g * (a + f)));
+    }
+}
+)GLSL";
+
 static const char* k_flux3_swiglu_shader = R"GLSL(
 #version 450
 
@@ -145,6 +297,31 @@ void main()
 }
 )GLSL";
 
+static const char* k_flux3_swiglu_pack4_shader = R"GLSL(
+#version 450
+
+layout (binding = 0) readonly buffer gate_blob { sfpvec4 gate_data[]; };
+layout (binding = 1) readonly buffer val_blob { sfpvec4 val_data[]; };
+layout (binding = 2) writeonly buffer y_blob { sfpvec4 y_data[]; };
+
+layout (push_constant) uniform parameter
+{
+    int total;
+} p;
+
+void main()
+{
+    const int idx = int(gl_GlobalInvocationID.x);
+    if (idx >= p.total)
+        return;
+
+    const vec4 g = vec4(buffer_ld4(gate_data, idx));
+    const vec4 v = vec4(buffer_ld4(val_data, idx));
+    const vec4 act = g / (vec4(1.0) + exp(-g));
+    buffer_st4(y_data, idx, afpvec4(act * v));
+}
+)GLSL";
+
 #endif // NCNN_VULKAN
 
 class Flux3AdaLN : public ncnn::Layer {
@@ -154,6 +331,8 @@ public:
         one_blob_only = false;
         support_inplace = false;
         support_vulkan = true;
+        support_vulkan_packing = true;
+        support_vulkan_any_packing = false;
         support_packing = false;
         support_bf16_storage = true;
         support_fp16_storage = false;
@@ -210,6 +389,14 @@ public:
         std::vector<ncnn::vk_specialization_type> specs;
         if (pipeline_->create(spirv.data(), spirv.size() * 4, specs) != 0)
             return -1;
+
+        std::vector<uint32_t> spirv4;
+        if (ncnn::compile_spirv_module(k_flux3_adaln_pack4_shader, opt, spirv4) != 0 || spirv4.empty())
+            return -1;
+        pipeline_pack4_ = new ncnn::Pipeline(vkdev);
+        pipeline_pack4_->set_local_size_xyz(256, 1, 1);
+        if (pipeline_pack4_->create(spirv4.data(), spirv4.size() * 4, specs) != 0)
+            return -1;
         return 0;
     }
 
@@ -217,6 +404,8 @@ public:
     {
         delete pipeline_;
         pipeline_ = nullptr;
+        delete pipeline_pack4_;
+        pipeline_pack4_ = nullptr;
         return 0;
     }
 
@@ -225,24 +414,25 @@ public:
         const ncnn::VkMat& x = bottom_blobs[0];
         const ncnn::VkMat& mod = bottom_blobs[1];
         const int D = x.w;
-        const int S = x.h;
+        const int H = x.h;
         ncnn::VkMat& y = top_blobs[0];
-        y.create(D, S, x.elemsize, x.elempack, opt.blob_vkallocator);
+        y.create(D, H, x.elemsize, x.elempack, opt.blob_vkallocator);
         if (y.empty()) return -100;
 
+        const ncnn::Pipeline* pipe = (x.elempack == 4) ? pipeline_pack4_ : pipeline_;
         std::vector<ncnn::VkMat> bindings = { x, mod, y };
         std::vector<ncnn::vk_constant_type> constants(5);
         constants[0].i = D;
-        constants[1].i = S;
-        constants[2].i = seg_ctx_ ? seg_ctx_->seq_txt : S;
-        constants[3].i = seg_ctx_ ? seg_ctx_->seq_txt_img : S;
+        constants[1].i = H;
+        constants[2].i = seg_ctx_ ? seg_ctx_->seq_txt : (H * x.elempack);
+        constants[3].i = seg_ctx_ ? seg_ctx_->seq_txt_img : (H * x.elempack);
         constants[4].f = eps_;
 
         ncnn::VkMat dispatcher;
-        dispatcher.w = S * 256;
+        dispatcher.w = H * 256;
         dispatcher.h = 1;
         dispatcher.c = 1;
-        cmd.record_pipeline(pipeline_, bindings, constants, dispatcher);
+        cmd.record_pipeline(pipe, bindings, constants, dispatcher);
         return 0;
     }
 #endif
@@ -252,6 +442,7 @@ private:
     float eps_ = 1e-6f;
 #if NCNN_VULKAN
     ncnn::Pipeline* pipeline_ = nullptr;
+    ncnn::Pipeline* pipeline_pack4_ = nullptr;
 #endif
 };
 
@@ -262,6 +453,8 @@ public:
         one_blob_only = false;
         support_inplace = false;
         support_vulkan = true;
+        support_vulkan_packing = true;
+        support_vulkan_any_packing = false;
         support_packing = false;
         support_bf16_storage = true;
         support_fp16_storage = false;
@@ -308,6 +501,14 @@ public:
         std::vector<ncnn::vk_specialization_type> specs;
         if (pipeline_->create(spirv.data(), spirv.size() * 4, specs) != 0)
             return -1;
+
+        std::vector<uint32_t> spirv4;
+        if (ncnn::compile_spirv_module(k_flux3_gate_add_pack4_shader, opt, spirv4) != 0 || spirv4.empty())
+            return -1;
+        pipeline_pack4_ = new ncnn::Pipeline(vkdev);
+        pipeline_pack4_->set_local_size_xyz(256, 1, 1);
+        if (pipeline_pack4_->create(spirv4.data(), spirv4.size() * 4, specs) != 0)
+            return -1;
         return 0;
     }
 
@@ -315,6 +516,8 @@ public:
     {
         delete pipeline_;
         pipeline_ = nullptr;
+        delete pipeline_pack4_;
+        pipeline_pack4_ = nullptr;
         return 0;
     }
 
@@ -325,23 +528,24 @@ public:
         const ncnn::VkMat& f = bottom_blobs[2];
         const ncnn::VkMat& mod = bottom_blobs[3];
         const int D = x.w;
-        const int S = x.h;
+        const int H = x.h;
         ncnn::VkMat& y = top_blobs[0];
-        y.create(D, S, x.elemsize, x.elempack, opt.blob_vkallocator);
+        y.create(D, H, x.elemsize, x.elempack, opt.blob_vkallocator);
         if (y.empty()) return -100;
 
+        const ncnn::Pipeline* pipe = (x.elempack == 4) ? pipeline_pack4_ : pipeline_;
         std::vector<ncnn::VkMat> bindings = { x, a, f, mod, y };
         std::vector<ncnn::vk_constant_type> constants(4);
         constants[0].i = D;
-        constants[1].i = S;
-        constants[2].i = seg_ctx_ ? seg_ctx_->seq_txt : S;
-        constants[3].i = seg_ctx_ ? seg_ctx_->seq_txt_img : S;
+        constants[1].i = H;
+        constants[2].i = seg_ctx_ ? seg_ctx_->seq_txt : (H * x.elempack);
+        constants[3].i = seg_ctx_ ? seg_ctx_->seq_txt_img : (H * x.elempack);
 
         ncnn::VkMat dispatcher;
         dispatcher.w = D;
-        dispatcher.h = S;
+        dispatcher.h = H;
         dispatcher.c = 1;
-        cmd.record_pipeline(pipeline_, bindings, constants, dispatcher);
+        cmd.record_pipeline(pipe, bindings, constants, dispatcher);
         return 0;
     }
 #endif
@@ -350,6 +554,7 @@ private:
     const Flux3SegContext* seg_ctx_ = nullptr;
 #if NCNN_VULKAN
     ncnn::Pipeline* pipeline_ = nullptr;
+    ncnn::Pipeline* pipeline_pack4_ = nullptr;
 #endif
 };
 
@@ -360,6 +565,8 @@ public:
         one_blob_only = false;
         support_inplace = false;
         support_vulkan = true;
+        support_vulkan_packing = true;
+        support_vulkan_any_packing = false;
         support_packing = false;
         support_bf16_storage = true;
         support_fp16_storage = false;
@@ -394,6 +601,14 @@ public:
         std::vector<ncnn::vk_specialization_type> specs;
         if (pipeline_->create(spirv.data(), spirv.size() * 4, specs) != 0)
             return -1;
+
+        std::vector<uint32_t> spirv4;
+        if (ncnn::compile_spirv_module(k_flux3_swiglu_pack4_shader, opt, spirv4) != 0 || spirv4.empty())
+            return -1;
+        pipeline_pack4_ = new ncnn::Pipeline(vkdev);
+        pipeline_pack4_->set_local_size_xyz(256, 1, 1);
+        if (pipeline_pack4_->create(spirv4.data(), spirv4.size() * 4, specs) != 0)
+            return -1;
         return 0;
     }
 
@@ -401,6 +616,8 @@ public:
     {
         delete pipeline_;
         pipeline_ = nullptr;
+        delete pipeline_pack4_;
+        pipeline_pack4_ = nullptr;
         return 0;
     }
 
@@ -412,6 +629,7 @@ public:
         y.create(g.w, g.h, g.elemsize, g.elempack, opt.blob_vkallocator);
         if (y.empty()) return -100;
 
+        const ncnn::Pipeline* pipe = (g.elempack == 4) ? pipeline_pack4_ : pipeline_;
         const int total = g.w * g.h;
         std::vector<ncnn::VkMat> bindings = { g, v, y };
         std::vector<ncnn::vk_constant_type> constants(1);
@@ -421,7 +639,7 @@ public:
         dispatcher.w = total;
         dispatcher.h = 1;
         dispatcher.c = 1;
-        cmd.record_pipeline(pipeline_, bindings, constants, dispatcher);
+        cmd.record_pipeline(pipe, bindings, constants, dispatcher);
         return 0;
     }
 #endif
@@ -429,6 +647,7 @@ public:
 private:
 #if NCNN_VULKAN
     ncnn::Pipeline* pipeline_ = nullptr;
+    ncnn::Pipeline* pipeline_pack4_ = nullptr;
 #endif
 };
 
