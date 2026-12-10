@@ -40,35 +40,43 @@ static ncnn::Mat concat_tokens_seq(const std::vector<ncnn::Mat>& mats)
     return out;
 }
 
-static void fill_broadcast_mod(
-    const StreamMod& txt_m, int seq_txt,
-    const StreamMod& img_m, int seq_img,
-    const StreamMod* cond_m, int seq_cond,
-    ncnn::Mat& shift_all,
-    ncnn::Mat& scale1_all,
-    ncnn::Mat& gate_all
+static ncnn::Mat build_single_mode_table(const StreamMod& m)
+{
+    const int dim = m.shift.w;
+    ncnn::Mat tab(dim, 3);
+    const size_t bytes = (size_t)dim * sizeof(float);
+    std::memcpy(tab.row(0), (const float*)m.shift, bytes);
+    std::memcpy(tab.row(1), (const float*)m.scale1, bytes);
+    std::memcpy(tab.row(2), (const float*)m.gate, bytes);
+    return tab;
+}
+
+static ncnn::Mat build_joint_mod_table(
+    const StreamMod& txt_m,
+    const StreamMod& img_m,
+    const StreamMod* cond_m
 )
 {
     const int dim = txt_m.shift.w;
-    const int total = seq_txt + seq_img + seq_cond;
-    shift_all.create(dim, total);
-    scale1_all.create(dim, total);
-    gate_all.create(dim, total);
-
-    auto fill_span = [&](int start, int count, const StreamMod& m) {
-        const size_t bytes = (size_t)dim * sizeof(float);
-        for (int r = 0; r < count; ++r)
-        {
-            std::memcpy(shift_all.row(start + r), (const float*)m.shift, bytes);
-            std::memcpy(scale1_all.row(start + r), (const float*)m.scale1, bytes);
-            std::memcpy(gate_all.row(start + r), (const float*)m.gate, bytes);
-        }
-    };
-
-    fill_span(0, seq_txt, txt_m);
-    fill_span(seq_txt, seq_img, img_m);
-    if (cond_m && seq_cond > 0)
-        fill_span(seq_txt + seq_img, seq_cond, *cond_m);
+    ncnn::Mat tab(dim, 9);
+    const size_t bytes = (size_t)dim * sizeof(float);
+    std::memcpy(tab.row(0), (const float*)txt_m.shift, bytes);
+    std::memcpy(tab.row(1), (const float*)txt_m.scale1, bytes);
+    std::memcpy(tab.row(2), (const float*)txt_m.gate, bytes);
+    std::memcpy(tab.row(3), (const float*)img_m.shift, bytes);
+    std::memcpy(tab.row(4), (const float*)img_m.scale1, bytes);
+    std::memcpy(tab.row(5), (const float*)img_m.gate, bytes);
+    if (cond_m)
+    {
+        std::memcpy(tab.row(6), (const float*)cond_m->shift, bytes);
+        std::memcpy(tab.row(7), (const float*)cond_m->scale1, bytes);
+        std::memcpy(tab.row(8), (const float*)cond_m->gate, bytes);
+    }
+    else
+    {
+        std::memset(tab.row(6), 0, bytes * 3);
+    }
+    return tab;
 }
 
 static void debug_mat_stats(const char* name, const ncnn::Mat& m)
@@ -99,6 +107,7 @@ Flux3Pipeline::~Flux3Pipeline()
 void Flux3Pipeline::configure_quant_net(ncnn::Net& net)
 {
     qwenimage::register_quant_gemm_layer(net);
+    register_flux3_ops(net, &seg_ctx_);
     net.opt.num_threads = cfg_.num_threads > 0 ? cfg_.num_threads : 4;
 #if NCNN_VULKAN
     if (cfg_.gpu_id >= 0)
@@ -448,15 +457,17 @@ bool Flux3Pipeline::generate(
             time_mod_.compute(sigma_curr, sigma_next, has_cond, mods);
             if (do_prof) p_tmod += elapsed_ms(ts);
 
-            // Stage 1: Early Per-Mode Blocks
+            // Stage 1: Early Per-Mode Blocks (all rows use mode 0 in 3-row mod_table)
+            seg_ctx_.seq_txt = 1 << 30;
+            seg_ctx_.seq_txt_img = 1 << 30;
+
             ts = Clock::now();
             ncnn::Mat h_txt;
             {
+                ncnn::Mat etxt_mod = build_single_mode_table(mods.early_txt);
                 ncnn::Extractor ex = early_txt_.create_extractor();
                 if (ex.input("in0", prompt_embeds) != 0 ||
-                    ex.input("mod_shift", mods.early_txt.shift) != 0 ||
-                    ex.input("mod_scale1", mods.early_txt.scale1) != 0 ||
-                    ex.input("mod_gate", mods.early_txt.gate) != 0 ||
+                    ex.input("mod_table", etxt_mod) != 0 ||
                     ex.input("cos", txt_cos) != 0 ||
                     ex.input("sin", txt_sin) != 0 ||
                     ex.extract("out0", h_txt) != 0)
@@ -470,11 +481,10 @@ bool Flux3Pipeline::generate(
             ts = Clock::now();
             ncnn::Mat h_img;
             {
+                ncnn::Mat eimg_mod = build_single_mode_table(mods.early_img);
                 ncnn::Extractor ex = early_img_.create_extractor();
                 if (ex.input("in0", latents) != 0 ||
-                    ex.input("mod_shift", mods.early_img.shift) != 0 ||
-                    ex.input("mod_scale1", mods.early_img.scale1) != 0 ||
-                    ex.input("mod_gate", mods.early_img.gate) != 0 ||
+                    ex.input("mod_table", eimg_mod) != 0 ||
                     ex.input("cos", img_cos) != 0 ||
                     ex.input("sin", img_sin) != 0 ||
                     ex.extract("out0", h_img) != 0)
@@ -489,11 +499,10 @@ bool Flux3Pipeline::generate(
             ncnn::Mat h_cond;
             if (has_cond)
             {
+                ncnn::Mat econd_mod = build_single_mode_table(mods.early_cond);
                 ncnn::Extractor ex = early_cond_.create_extractor();
                 if (ex.input("in0", cond_tokens) != 0 ||
-                    ex.input("mod_shift", mods.early_cond.shift) != 0 ||
-                    ex.input("mod_scale1", mods.early_cond.scale1) != 0 ||
-                    ex.input("mod_gate", mods.early_cond.gate) != 0 ||
+                    ex.input("mod_table", econd_mod) != 0 ||
                     ex.input("cos", cond_cos) != 0 ||
                     ex.input("sin", cond_sin) != 0 ||
                     ex.extract("out0", h_cond) != 0)
@@ -505,18 +514,18 @@ bool Flux3Pipeline::generate(
             if (do_prof) p_econd += elapsed_ms(ts);
 
             // Stage 2: 28 Joint Single-Stream Blocks over [txt | img | (cond)]
+            // Zero broadcast PCIe traffic: pass only 108 KB [3072, 9] mod_table + push-constant boundaries!
             ts = Clock::now();
             ncnn::Mat h_joint = has_cond
                 ? concat_tokens_seq({ h_txt, h_img, h_cond })
                 : concat_tokens_seq({ h_txt, h_img });
-
-            ncnn::Mat s_shift, s_scale1, s_gate;
-            fill_broadcast_mod(
-                mods.single_txt, seq_txt,
-                mods.single_img, seq_img,
-                has_cond ? &mods.single_cond : nullptr, seq_cond,
-                s_shift, s_scale1, s_gate
+            ncnn::Mat joint_mod = build_joint_mod_table(
+                mods.single_txt,
+                mods.single_img,
+                has_cond ? &mods.single_cond : nullptr
             );
+            seg_ctx_.seq_txt = seq_txt;
+            seg_ctx_.seq_txt_img = seq_txt + seq_img;
             if (do_prof) p_prep += elapsed_ms(ts);
 
             ts = Clock::now();
@@ -524,9 +533,7 @@ bool Flux3Pipeline::generate(
             {
                 ncnn::Extractor ex = single_blocks_.create_extractor();
                 if (ex.input("in0", h_joint) != 0 ||
-                    ex.input("mod_shift", s_shift) != 0 ||
-                    ex.input("mod_scale1", s_scale1) != 0 ||
-                    ex.input("mod_gate", s_gate) != 0 ||
+                    ex.input("mod_table", joint_mod) != 0 ||
                     ex.input("cos", joint_cos) != 0 ||
                     ex.input("sin", joint_sin) != 0 ||
                     ex.extract("out0", out_joint) != 0)

@@ -3,6 +3,7 @@
 #include "bpe_tokenizer.h"
 #include "edit_input.h"
 #include "flux2_vae.h"
+#include "flux3_ops.h"
 #include "mat.h"
 #include "net.h"
 #include "time_mod.h"
@@ -73,6 +74,7 @@ private:
 
     EngineConfig cfg_;
     std::atomic<bool> cancel_requested_{false};
+    Flux3SegContext seg_ctx_;
 
     std::unique_ptr<BpeTokenizer> tokenizer_;
 

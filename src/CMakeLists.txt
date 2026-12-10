@@ -14,6 +14,7 @@ endif()
 
 set(FLUX3_CORE_SOURCES
     flux3_pipeline.cpp
+    flux3_ops.cpp
     flux2_vae.cpp
     edit_input.cpp
     rope_4d.cpp
