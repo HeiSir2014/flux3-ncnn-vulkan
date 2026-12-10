@@ -54,45 +54,89 @@ static inline float catmull_rom(float p0, float p1, float p2, float p3, float t)
 
 static ncnn::Mat upsample_latents_bicubic(const ncnn::Mat& src, int sh, int sw, int dh, int dw)
 {
-    const int C = src.w; // 128
-    ncnn::Mat dst(C, dh * dw);
-    const float scale_y = (float)sh / (float)dh;
-    const float scale_x = (float)sw / (float)dw;
+    // FLUX.3 tokens are 2x2-patchified 32ch VAE latents: channel c occupies [c*4 + {0,1,2,3}] = {TL, TR, BL, BR}.
+    // Must unpatchify to continuous [32, sh*2, sw*2] BEFORE bicubic upsampling, then re-patchify to [128, dh*dw],
+    // otherwise interpolating packed 2x2 sub-pixels directly creates 2x2 checkerboard aliasing!
+    const int sH = sh * 2;
+    const int sW = sw * 2;
+    const int dH = dh * 2;
+    const int dW = dw * 2;
 
-    for (int y = 0; y < dh; ++y)
+    std::vector<float> s32((size_t)32 * sH * sW);
+    for (int y = 0; y < sh; ++y)
+    {
+        for (int x = 0; x < sw; ++x)
+        {
+            const float* tok = src.row(y * sw + x);
+            for (int c = 0; c < 32; ++c)
+            {
+                const int b = c * 4;
+                float* ch = s32.data() + (size_t)c * sH * sW;
+                ch[(y * 2 + 0) * sW + (x * 2 + 0)] = tok[b + 0];
+                ch[(y * 2 + 0) * sW + (x * 2 + 1)] = tok[b + 1];
+                ch[(y * 2 + 1) * sW + (x * 2 + 0)] = tok[b + 2];
+                ch[(y * 2 + 1) * sW + (x * 2 + 1)] = tok[b + 3];
+            }
+        }
+    }
+
+    std::vector<float> d32((size_t)32 * dH * dW);
+    const float scale_y = (float)sH / (float)dH;
+    const float scale_x = (float)sW / (float)dW;
+
+    for (int y = 0; y < dH; ++y)
     {
         const float fy = (y + 0.5f) * scale_y - 0.5f;
         const int iy = (int)std::floor(fy);
         const float ty = fy - iy;
         int ys[4];
         for (int k = 0; k < 4; ++k)
-            ys[k] = std::max(0, std::min(sh - 1, iy - 1 + k));
+            ys[k] = std::max(0, std::min(sH - 1, iy - 1 + k));
 
-        for (int x = 0; x < dw; ++x)
+        for (int x = 0; x < dW; ++x)
         {
             const float fx = (x + 0.5f) * scale_x - 0.5f;
             const int ix = (int)std::floor(fx);
             const float tx = fx - ix;
             int xs[4];
             for (int k = 0; k < 4; ++k)
-                xs[k] = std::max(0, std::min(sw - 1, ix - 1 + k));
+                xs[k] = std::max(0, std::min(sW - 1, ix - 1 + k));
 
-            float* out_row = dst.row(y * dw + x);
-            for (int c = 0; c < C; ++c)
+            for (int c = 0; c < 32; ++c)
             {
+                const float* ch = s32.data() + (size_t)c * sH * sW;
                 float col_v[4];
                 for (int ky = 0; ky < 4; ++ky)
                 {
-                    const int row_base = ys[ky] * sw;
+                    const int rb = ys[ky] * sW;
                     col_v[ky] = catmull_rom(
-                        src.row(row_base + xs[0])[c],
-                        src.row(row_base + xs[1])[c],
-                        src.row(row_base + xs[2])[c],
-                        src.row(row_base + xs[3])[c],
+                        ch[rb + xs[0]],
+                        ch[rb + xs[1]],
+                        ch[rb + xs[2]],
+                        ch[rb + xs[3]],
                         tx
                     );
                 }
-                out_row[c] = catmull_rom(col_v[0], col_v[1], col_v[2], col_v[3], ty);
+                d32[(size_t)c * dH * dW + (size_t)y * dW + x] =
+                    catmull_rom(col_v[0], col_v[1], col_v[2], col_v[3], ty);
+            }
+        }
+    }
+
+    ncnn::Mat dst(128, dh * dw);
+    for (int y = 0; y < dh; ++y)
+    {
+        for (int x = 0; x < dw; ++x)
+        {
+            float* tok = dst.row(y * dw + x);
+            for (int c = 0; c < 32; ++c)
+            {
+                const int b = c * 4;
+                const float* ch = d32.data() + (size_t)c * dH * dW;
+                tok[b + 0] = ch[(y * 2 + 0) * dW + (x * 2 + 0)];
+                tok[b + 1] = ch[(y * 2 + 0) * dW + (x * 2 + 1)];
+                tok[b + 2] = ch[(y * 2 + 1) * dW + (x * 2 + 0)];
+                tok[b + 3] = ch[(y * 2 + 1) * dW + (x * 2 + 1)];
             }
         }
     }
@@ -1037,7 +1081,7 @@ bool Flux3Pipeline::generate(
             const auto t_hr = Clock::now();
             ncnn::Mat hr_lat = upsample_latents_bicubic(latents, lh, lw, hr_lh, hr_lw);
 
-            const std::vector<float> ref_sigmas = { 0.36f, 0.17f, 0.0f };
+            const std::vector<float> ref_sigmas = { 0.28f, 0.13f, 0.0f };
             const int ref_steps = (int)ref_sigmas.size() - 1;
             {
                 std::mt19937_64 rng(params.seed ^ 0x9e3779b97f4a7c15ULL);
