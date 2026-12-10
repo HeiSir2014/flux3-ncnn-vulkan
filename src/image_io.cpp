@@ -167,7 +167,9 @@ int save_image(const path_t& outpath, const ncnn::Mat& outimage, int b, int batc
     {
 #if _WIN32
         ensure_wic_initialized();
-        return wic_encode_image(outpath_b.c_str(), outimage.w, outimage.h, outimage.elempack, outimage.data);
+        ncnn::Mat bgr = outimage.clone();
+        convert_bgr_to_rgb(bgr);
+        return wic_encode_image(outpath_b.c_str(), bgr.w, bgr.h, bgr.elempack, bgr.data);
 #else
         return png_save(outpath_b.c_str(), outimage.w, outimage.h, outimage.elempack, (const unsigned char*)outimage.data);
 #endif
@@ -177,7 +179,9 @@ int save_image(const path_t& outpath, const ncnn::Mat& outimage, int b, int batc
     {
 #if _WIN32
         ensure_wic_initialized();
-        return wic_encode_jpeg_image(outpath_b.c_str(), outimage.w, outimage.h, outimage.elempack, outimage.data);
+        ncnn::Mat bgr = outimage.clone();
+        convert_bgr_to_rgb(bgr);
+        return wic_encode_jpeg_image(outpath_b.c_str(), bgr.w, bgr.h, bgr.elempack, bgr.data);
 #else
         return jpeg_save(outpath_b.c_str(), outimage.w, outimage.h, outimage.elempack, (const unsigned char*)outimage.data);
 #endif
