@@ -823,21 +823,57 @@ bool Flux3Pipeline::generate(
                 }
 
                 // Stage 2: Zero-PCIe GPU concat + 28 Joint Single-Stream Blocks
+                // Normalize elempack when streams disagree (e.g. multi-ref seq_cond % 4 != 0 -> pack1
+                // while txt/img are pack4), otherwise row counts and byte strides diverge and corrupt h_joint_vk.
                 ncnn::VkMat h_joint_vk;
                 {
                     auto ts = Clock::now();
                     ncnn::VkCompute cmd(vkdev);
-                    const int joint_h = h_txt_vk.h + h_img_vk.h + (has_cond ? h_cond_vk.h : 0);
-                    h_joint_vk.create(h_txt_vk.w, joint_h, h_txt_vk.elemsize, h_txt_vk.elempack, persist_alloc);
-                    if (h_joint_vk.empty())
+                    ncnn::Option opt_scratch = opt_dit;
+                    opt_scratch.blob_vkallocator = scratch_alloc;
+                    opt_scratch.workspace_vkallocator = scratch_alloc;
+
+                    const bool same_ep = (h_txt_vk.elempack == h_img_vk.elempack) &&
+                                         (!has_cond || h_cond_vk.elempack == h_txt_vk.elempack);
+                    ncnn::VkMat h_txt_use = h_txt_vk;
+                    ncnn::VkMat h_img_use = h_img_vk;
+                    ncnn::VkMat h_cond_use = h_cond_vk;
+                    if (!same_ep)
+                    {
+                        if (h_txt_use.elempack != 1)
+                            vkdev->convert_packing(h_txt_vk, h_txt_use, 1, cmd, opt_scratch);
+                        if (h_img_use.elempack != 1)
+                            vkdev->convert_packing(h_img_vk, h_img_use, 1, cmd, opt_scratch);
+                        if (has_cond && h_cond_use.elempack != 1)
+                            vkdev->convert_packing(h_cond_vk, h_cond_use, 1, cmd, opt_scratch);
+                    }
+
+                    const int joint_h = h_txt_use.h + h_img_use.h + (has_cond ? h_cond_use.h : 0);
+                    const int total_seq = seq_txt + seq_img + (has_cond ? seq_cond : 0);
+                    const bool repack_joint_p4 = (!same_ep) && opt_dit.use_packing_layout && (total_seq % 4 == 0);
+                    ncnn::VkMat h_joint_raw;
+                    h_joint_raw.create(
+                        h_txt_use.w,
+                        joint_h,
+                        h_txt_use.elemsize,
+                        h_txt_use.elempack,
+                        repack_joint_p4 ? scratch_alloc : persist_alloc
+                    );
+                    if (h_joint_raw.empty())
                     {
                         err = "OOM allocating h_joint_vk";
                         return false;
                     }
-                    gpu_ops_.record_copy_rows(h_txt_vk, 0, h_joint_vk, 0, h_txt_vk.h, cmd);
-                    gpu_ops_.record_copy_rows(h_img_vk, 0, h_joint_vk, h_txt_vk.h, h_img_vk.h, cmd);
+                    gpu_ops_.record_copy_rows(h_txt_use, 0, h_joint_raw, 0, h_txt_use.h, cmd);
+                    gpu_ops_.record_copy_rows(h_img_use, 0, h_joint_raw, h_txt_use.h, h_img_use.h, cmd);
                     if (has_cond)
-                        gpu_ops_.record_copy_rows(h_cond_vk, 0, h_joint_vk, h_txt_vk.h + h_img_vk.h, h_cond_vk.h, cmd);
+                        gpu_ops_.record_copy_rows(h_cond_use, 0, h_joint_raw, h_txt_use.h + h_img_use.h, h_cond_use.h, cmd);
+
+                    if (repack_joint_p4)
+                        vkdev->convert_packing(h_joint_raw, h_joint_vk, 4, cmd, opt_dit);
+                    else
+                        h_joint_vk = h_joint_raw;
+
                     if (cmd.submit_and_wait() != 0)
                     {
                         err = "GPU concat failed";
@@ -845,8 +881,6 @@ bool Flux3Pipeline::generate(
                     }
                     if (do_prof) p_prep += elapsed_ms(ts);
                 }
-                const int txt_h_packed = h_txt_vk.h;
-                const int img_h_packed = h_img_vk.h;
                 h_txt_vk.release();
                 h_img_vk.release();
                 h_cond_vk.release();
@@ -888,14 +922,48 @@ bool Flux3Pipeline::generate(
                 {
                     auto ts = Clock::now();
                     ncnn::VkCompute cmd(vkdev);
-                    ncnn::VkMat img_slice_vk;
-                    img_slice_vk.create(out_joint_vk.w, img_h_packed, out_joint_vk.elemsize, out_joint_vk.elempack, persist_alloc);
-                    if (img_slice_vk.empty())
+                    ncnn::Option opt_scratch = opt_dit;
+                    opt_scratch.blob_vkallocator = scratch_alloc;
+                    opt_scratch.workspace_vkallocator = scratch_alloc;
+
+                    ncnn::VkMat out_joint_use = out_joint_vk;
+                    int slice_txt_h = 0;
+                    int slice_img_h = 0;
+                    if (out_joint_use.elempack == 4 && (seq_txt % 4 == 0) && (seq_img % 4 == 0))
+                    {
+                        slice_txt_h = seq_txt / 4;
+                        slice_img_h = seq_img / 4;
+                    }
+                    else
+                    {
+                        if (out_joint_use.elempack != 1)
+                            vkdev->convert_packing(out_joint_vk, out_joint_use, 1, cmd, opt_scratch);
+                        slice_txt_h = seq_txt;
+                        slice_img_h = seq_img;
+                    }
+
+                    const int target_img_ep = latents_f32_vk.elempack;
+                    const bool repack_slice = (out_joint_use.elempack != target_img_ep);
+                    ncnn::VkMat img_slice_raw;
+                    img_slice_raw.create(
+                        out_joint_use.w,
+                        slice_img_h,
+                        out_joint_use.elemsize,
+                        out_joint_use.elempack,
+                        repack_slice ? scratch_alloc : persist_alloc
+                    );
+                    if (img_slice_raw.empty())
                     {
                         err = "OOM allocating img_slice_vk";
                         return false;
                     }
-                    gpu_ops_.record_copy_rows(out_joint_vk, txt_h_packed, img_slice_vk, 0, img_h_packed, cmd);
+                    gpu_ops_.record_copy_rows(out_joint_use, slice_txt_h, img_slice_raw, 0, slice_img_h, cmd);
+
+                    ncnn::VkMat img_slice_vk;
+                    if (repack_slice)
+                        vkdev->convert_packing(img_slice_raw, img_slice_vk, target_img_ep, cmd, opt_dit);
+                    else
+                        img_slice_vk = img_slice_raw;
 
                     ncnn::VkMat velocity_vk;
                     ncnn::Extractor ex = out_head_.create_extractor();
@@ -1295,11 +1363,14 @@ bool Flux3Pipeline::generate(
                                     std::memcpy(tile_lat.row(r * tile_w + c), hr_lat.row((y0 + r) * lvl_lw + (x0 + c)), 128 * sizeof(float));
 
                             ncnn::VkMat h_joint_vk;
-                            int txt_h_p = 0, img_h_p = 0;
                             {
                                 seg_ctx_.seq_txt = 1 << 30;
                                 seg_ctx_.seq_txt_img = 1 << 30;
                                 ncnn::VkCompute cmd(vkdev);
+                                ncnn::Option opt_scratch = opt_dit;
+                                opt_scratch.blob_vkallocator = scratch_alloc;
+                                opt_scratch.workspace_vkallocator = scratch_alloc;
+
                                 ncnn::VkMat h_img_vk;
                                 ncnn::Extractor ex = early_img_.create_extractor();
                                 bind_hr(ex);
@@ -1312,16 +1383,38 @@ bool Flux3Pipeline::generate(
                                     err = "HR refine early_img GPU failed";
                                     return false;
                                 }
-                                txt_h_p = h_txt_ref_vk.h;
-                                img_h_p = h_img_vk.h;
-                                h_joint_vk.create(h_txt_ref_vk.w, txt_h_p + img_h_p, h_txt_ref_vk.elemsize, h_txt_ref_vk.elempack, persist_alloc);
-                                if (h_joint_vk.empty())
+                                const bool same_ep = (h_txt_ref_vk.elempack == h_img_vk.elempack);
+                                ncnn::VkMat h_txt_use = h_txt_ref_vk;
+                                ncnn::VkMat h_img_use = h_img_vk;
+                                if (!same_ep)
+                                {
+                                    if (h_txt_use.elempack != 1)
+                                        vkdev->convert_packing(h_txt_ref_vk, h_txt_use, 1, cmd, opt_scratch);
+                                    if (h_img_use.elempack != 1)
+                                        vkdev->convert_packing(h_img_vk, h_img_use, 1, cmd, opt_scratch);
+                                }
+                                const int total_tile_seq = seq_txt + tile_seq;
+                                const bool repack_joint_p4 = (!same_ep) && opt_dit.use_packing_layout && (total_tile_seq % 4 == 0);
+                                ncnn::VkMat h_joint_raw;
+                                h_joint_raw.create(
+                                    h_txt_use.w,
+                                    h_txt_use.h + h_img_use.h,
+                                    h_txt_use.elemsize,
+                                    h_txt_use.elempack,
+                                    repack_joint_p4 ? scratch_alloc : persist_alloc
+                                );
+                                if (h_joint_raw.empty())
                                 {
                                     err = "OOM allocating HR h_joint_vk";
                                     return false;
                                 }
-                                gpu_ops_.record_copy_rows(h_txt_ref_vk, 0, h_joint_vk, 0, txt_h_p, cmd);
-                                gpu_ops_.record_copy_rows(h_img_vk, 0, h_joint_vk, txt_h_p, img_h_p, cmd);
+                                gpu_ops_.record_copy_rows(h_txt_use, 0, h_joint_raw, 0, h_txt_use.h, cmd);
+                                gpu_ops_.record_copy_rows(h_img_use, 0, h_joint_raw, h_txt_use.h, h_img_use.h, cmd);
+                                if (repack_joint_p4)
+                                    vkdev->convert_packing(h_joint_raw, h_joint_vk, 4, cmd, opt_dit);
+                                else
+                                    h_joint_vk = h_joint_raw;
+
                                 if (cmd.submit_and_wait() != 0)
                                 {
                                     err = "HR refine early_img+concat submit failed";
@@ -1334,6 +1427,10 @@ bool Flux3Pipeline::generate(
                                 seg_ctx_.seq_txt = seq_txt;
                                 seg_ctx_.seq_txt_img = seq_txt + tile_seq;
                                 ncnn::VkCompute cmd(vkdev);
+                                ncnn::Option opt_scratch = opt_dit;
+                                opt_scratch.blob_vkallocator = scratch_alloc;
+                                opt_scratch.workspace_vkallocator = scratch_alloc;
+
                                 ncnn::VkMat out_joint_vk;
                                 ncnn::Extractor ex_s = single_blocks_.create_extractor();
                                 bind_hr(ex_s);
@@ -1346,9 +1443,24 @@ bool Flux3Pipeline::generate(
                                     err = "HR refine single_blocks GPU failed";
                                     return false;
                                 }
+                                ncnn::VkMat out_joint_use = out_joint_vk;
+                                int slice_txt_h = 0;
+                                int slice_img_h = 0;
+                                if (out_joint_use.elempack == 4 && (seq_txt % 4 == 0) && (tile_seq % 4 == 0))
+                                {
+                                    slice_txt_h = seq_txt / 4;
+                                    slice_img_h = tile_seq / 4;
+                                }
+                                else
+                                {
+                                    if (out_joint_use.elempack != 1)
+                                        vkdev->convert_packing(out_joint_vk, out_joint_use, 1, cmd, opt_scratch);
+                                    slice_txt_h = seq_txt;
+                                    slice_img_h = tile_seq;
+                                }
                                 ncnn::VkMat img_slice_vk;
-                                img_slice_vk.create(out_joint_vk.w, img_h_p, out_joint_vk.elemsize, out_joint_vk.elempack, persist_alloc);
-                                gpu_ops_.record_copy_rows(out_joint_vk, txt_h_p, img_slice_vk, 0, img_h_p, cmd);
+                                img_slice_vk.create(out_joint_use.w, slice_img_h, out_joint_use.elemsize, out_joint_use.elempack, persist_alloc);
+                                gpu_ops_.record_copy_rows(out_joint_use, slice_txt_h, img_slice_vk, 0, slice_img_h, cmd);
 
                                 ncnn::VkMat vel_vk;
                                 ncnn::Extractor ex_h = out_head_.create_extractor();
