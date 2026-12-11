@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <vector>
 
 namespace flux3 {
@@ -132,6 +133,15 @@ bool Flux2Vae::encode_to_tokens(
     }
 
     ncnn::Mat latent32;
+#if NCNN_VULKAN
+    std::unique_ptr<ncnn::VkBlobAllocator> vae_blob_alloc;
+    std::unique_ptr<ncnn::VkStagingAllocator> vae_staging_alloc;
+    if (const ncnn::VulkanDevice* vkdev = encoder_.vulkan_device())
+    {
+        vae_blob_alloc.reset(new ncnn::VkBlobAllocator(vkdev));
+        vae_staging_alloc.reset(new ncnn::VkStagingAllocator(vkdev));
+    }
+#endif
     const int tile_px = 512;
     const int overlap_px = 64;
     if (w <= tile_px && h <= tile_px)
@@ -142,6 +152,14 @@ bool Flux2Vae::encode_to_tokens(
         in_mat.substract_mean_normalize(mean_vals, norm_vals);
 
         ncnn::Extractor ex = encoder_.create_extractor();
+#if NCNN_VULKAN
+        if (vae_blob_alloc && vae_staging_alloc)
+        {
+            ex.set_blob_vkallocator(vae_blob_alloc.get());
+            ex.set_workspace_vkallocator(vae_blob_alloc.get());
+            ex.set_staging_vkallocator(vae_staging_alloc.get());
+        }
+#endif
         if (ex.input("in0", in_mat) != 0 || ex.extract("out0", latent32) != 0)
         {
             err = "VAE encoder inference failed";
@@ -194,6 +212,14 @@ bool Flux2Vae::encode_to_tokens(
                 ncnn::Mat tile_lat;
                 {
                     ncnn::Extractor ex = encoder_.create_extractor();
+#if NCNN_VULKAN
+                    if (vae_blob_alloc && vae_staging_alloc)
+                    {
+                        ex.set_blob_vkallocator(vae_blob_alloc.get());
+                        ex.set_workspace_vkallocator(vae_blob_alloc.get());
+                        ex.set_staging_vkallocator(vae_staging_alloc.get());
+                    }
+#endif
                     if (ex.input("in0", in_mat) != 0 || ex.extract("out0", tile_lat) != 0)
                     {
                         err = "VAE tiled encoder inference failed";
@@ -275,7 +301,24 @@ bool Flux2Vae::encode_to_tokens(
 
 bool Flux2Vae::run_decoder_raw(const ncnn::Mat& latent32, ncnn::Mat& rgb_f32, std::string& err)
 {
+#if NCNN_VULKAN
+    std::unique_ptr<ncnn::VkBlobAllocator> dec_blob_alloc;
+    std::unique_ptr<ncnn::VkStagingAllocator> dec_staging_alloc;
+    if (const ncnn::VulkanDevice* vkdev = decoder_.vulkan_device())
+    {
+        dec_blob_alloc.reset(new ncnn::VkBlobAllocator(vkdev));
+        dec_staging_alloc.reset(new ncnn::VkStagingAllocator(vkdev));
+    }
+#endif
     ncnn::Extractor ex = decoder_.create_extractor();
+#if NCNN_VULKAN
+    if (dec_blob_alloc && dec_staging_alloc)
+    {
+        ex.set_blob_vkallocator(dec_blob_alloc.get());
+        ex.set_workspace_vkallocator(dec_blob_alloc.get());
+        ex.set_staging_vkallocator(dec_staging_alloc.get());
+    }
+#endif
     if (ex.input("in0", latent32) != 0 || ex.extract("out0", rgb_f32) != 0)
     {
         err = "VAE decoder inference failed";

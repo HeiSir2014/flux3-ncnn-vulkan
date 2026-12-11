@@ -403,15 +403,34 @@ bool Flux3Pipeline::encode_prompt(const std::string& prompt, ncnn::Mat& prompt_e
     ncnn::Mat cos_mat, sin_mat;
     compute_qwen3_text_rope(pos_ids, cos_mat, sin_mat);
 
-    ncnn::Extractor ex = text_encoder_.create_extractor();
-    if (ex.input("in0", ids_mat) != 0 ||
-        ex.input("in1", mask_mat) != 0 ||
-        ex.input("in2", cos_mat) != 0 ||
-        ex.input("in3", sin_mat) != 0 ||
-        ex.extract("out0", prompt_embeds) != 0)
+#if NCNN_VULKAN
+    std::unique_ptr<ncnn::VkBlobAllocator> te_blob_alloc;
+    std::unique_ptr<ncnn::VkStagingAllocator> te_staging_alloc;
+    if (const ncnn::VulkanDevice* vkdev = text_encoder_.vulkan_device())
     {
-        err = "text_encoder inference failed";
-        return false;
+        te_blob_alloc.reset(new ncnn::VkBlobAllocator(vkdev));
+        te_staging_alloc.reset(new ncnn::VkStagingAllocator(vkdev));
+    }
+#endif
+    {
+        ncnn::Extractor ex = text_encoder_.create_extractor();
+#if NCNN_VULKAN
+        if (te_blob_alloc && te_staging_alloc)
+        {
+            ex.set_blob_vkallocator(te_blob_alloc.get());
+            ex.set_workspace_vkallocator(te_blob_alloc.get());
+            ex.set_staging_vkallocator(te_staging_alloc.get());
+        }
+#endif
+        if (ex.input("in0", ids_mat) != 0 ||
+            ex.input("in1", mask_mat) != 0 ||
+            ex.input("in2", cos_mat) != 0 ||
+            ex.input("in3", sin_mat) != 0 ||
+            ex.extract("out0", prompt_embeds) != 0)
+        {
+            err = "text_encoder inference failed";
+            return false;
+        }
     }
     if (std::getenv("FLUX3_PROFILE") != nullptr)
     {
@@ -555,6 +574,16 @@ bool Flux3Pipeline::generate(
         const auto t0 = Clock::now();
         if (!load_dit(has_cond, err))
             return false;
+        // Ensure DiT weights are unloaded on early-return error/cancel paths when VRAM is tight
+        // so failed jobs never leave multi-GB subgraphs pinned across engine switches.
+        struct DitUnloadGuard {
+            Flux3Pipeline* self;
+            bool should_unload;
+            ~DitUnloadGuard() {
+                if (should_unload)
+                    self->unload_dit();
+            }
+        } dit_guard{ this, cfg_.low_vram || !cfg_.keep_resident };
         const double dit_load_ms = elapsed_ms(t0);
         const bool do_prof = std::getenv("FLUX3_PROFILE") != nullptr;
         double p_tmod = 0, p_etxt = 0, p_eimg = 0, p_econd = 0, p_prep = 0, p_single = 0, p_head = 0;
@@ -588,6 +617,11 @@ bool Flux3Pipeline::generate(
                 ncnn::VkAllocator* scratch;
                 ncnn::VkAllocator* staging;
                 ~AllocGuard() {
+                    // Explicitly release Vulkan slabs before returning allocators to VulkanDevice's pool;
+                    // reclaim_*_allocator alone keeps slabs resident forever inside the pinned DLL.
+                    persist->clear();
+                    scratch->clear();
+                    staging->clear();
                     dev->reclaim_blob_allocator(persist);
                     dev->reclaim_blob_allocator(scratch);
                     dev->reclaim_staging_allocator(staging);
@@ -1189,6 +1223,9 @@ bool Flux3Pipeline::generate(
                         ncnn::VkAllocator* scratch;
                         ncnn::VkAllocator* staging;
                         ~HrAllocGuard() {
+                            persist->clear();
+                            scratch->clear();
+                            staging->clear();
                             dev->reclaim_blob_allocator(persist);
                             dev->reclaim_blob_allocator(scratch);
                             dev->reclaim_staging_allocator(staging);
@@ -1505,7 +1542,14 @@ bool Flux3Pipeline::generate(
         }
 
         if (cfg_.low_vram)
+        {
+            dit_guard.should_unload = false;
             unload_dit();
+        }
+        else
+        {
+            dit_guard.should_unload = false;
+        }
         timings.transformer_ms = elapsed_ms(t0);
     }
 
