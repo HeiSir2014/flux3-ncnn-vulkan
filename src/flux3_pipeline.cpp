@@ -202,7 +202,8 @@ void Flux3Pipeline::configure_quant_net(ncnn::Net& net)
     register_flux3_ops(net, &seg_ctx_);
     net.opt.num_threads = cfg_.num_threads > 0 ? cfg_.num_threads : 4;
 #if NCNN_VULKAN
-    if (cfg_.gpu_id >= 0)
+    const bool has_gpu = (cfg_.gpu_id >= 0 && cfg_.gpu_id < ncnn::get_gpu_count());
+    if (has_gpu)
     {
         net.set_vulkan_device(cfg_.gpu_id);
         net.opt.use_vulkan_compute = true;
@@ -212,7 +213,7 @@ void Flux3Pipeline::configure_quant_net(ncnn::Net& net)
     net.opt.use_fp16_storage = false;
     net.opt.use_fp16_arithmetic = false;
 #if NCNN_VULKAN
-    if (cfg_.gpu_id >= 0 && ncnn::get_gpu_info(cfg_.gpu_id).support_bf16_storage())
+    if (has_gpu && ncnn::get_gpu_info(cfg_.gpu_id).support_bf16_storage())
     {
         net.opt.use_bf16_packed = true;
         net.opt.use_bf16_storage = true;
@@ -225,6 +226,10 @@ void Flux3Pipeline::configure_quant_net(ncnn::Net& net)
 bool Flux3Pipeline::init(const EngineConfig& cfg, std::string& err)
 {
     cfg_ = cfg;
+#if NCNN_VULKAN
+    if (cfg_.gpu_id >= 0 && cfg_.gpu_id >= ncnn::get_gpu_count())
+        cfg_.gpu_id = -1;
+#endif
     if (!load_tokenizer(err))
         return false;
     if (!vae_.load_bn(cfg_.model_dir + "/vae/vae_bn.bin", err))

@@ -34,6 +34,31 @@ qi_log_cb g_log_cb = nullptr;
 void* g_log_user_data = nullptr;
 std::atomic<uint64_t> g_tmp_seq{0};
 
+std::mutex g_gpu_mutex;
+int g_gpu_refcount = 0;
+
+void retain_gpu()
+{
+    std::lock_guard<std::mutex> lock(g_gpu_mutex);
+#if NCNN_VULKAN
+    if (g_gpu_refcount == 0)
+        ncnn::create_gpu_instance();
+#endif
+    ++g_gpu_refcount;
+}
+
+void release_gpu()
+{
+    std::lock_guard<std::mutex> lock(g_gpu_mutex);
+    if (g_gpu_refcount <= 0)
+        return;
+    --g_gpu_refcount;
+#if NCNN_VULKAN
+    if (g_gpu_refcount == 0)
+        ncnn::destroy_gpu_instance();
+#endif
+}
+
 void emit_log(int32_t level, const char* tag, const std::string& msg)
 {
     std::lock_guard<std::mutex> lock(g_log_mutex);
@@ -203,6 +228,8 @@ QI_API qi_engine_t* qi_engine_create(const qi_engine_config_t* config, char* err
         return nullptr;
     }
 
+    retain_gpu();
+
     auto engine = std::make_unique<qi_engine>();
     flux3::EngineConfig cfg;
     cfg.model_dir = config->model_dir;
@@ -215,6 +242,8 @@ QI_API qi_engine_t* qi_engine_create(const qi_engine_config_t* config, char* err
     std::string err;
     if (!engine->pipe.init(cfg, err))
     {
+        engine.reset();
+        release_gpu();
         write_err(err_buf, err_buf_size, err);
         return nullptr;
     }
@@ -225,7 +254,9 @@ QI_API qi_engine_t* qi_engine_create(const qi_engine_config_t* config, char* err
 
 QI_API void qi_engine_destroy(qi_engine_t* engine)
 {
+    if (!engine) return;
     delete engine;
+    release_gpu();
 }
 
 QI_API void qi_engine_unload(qi_engine_t* engine)
