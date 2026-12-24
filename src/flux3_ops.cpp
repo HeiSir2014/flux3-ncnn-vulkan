@@ -2024,7 +2024,11 @@ public:
 
     int load_param(const ncnn::ParamDict& pd) override
     {
-        fallback_sdpa_ = ncnn::create_layer("SDPA");
+#if NCNN_VULKAN
+        fallback_sdpa_ = ncnn::create_layer_vulkan("SDPA");
+        if (!fallback_sdpa_)
+#endif
+            fallback_sdpa_ = ncnn::create_layer("SDPA");
         if (!fallback_sdpa_)
             return -1;
         return fallback_sdpa_->load_param(pd);
@@ -2045,6 +2049,11 @@ public:
                 return -1;
         }
         use_sage_ = false;
+        // Exact BF16/FP32 SDPA_vulkan is default for maximum portrait realism & gaze/text fidelity
+        // (~+3.5s on RTX 3060 vs 7-bit linear INT8 P@V). Opt into INT8 P@V via FLUX3_ENABLE_SAGE_INT8=1.
+        const char* enable_sage = std::getenv("FLUX3_ENABLE_SAGE_INT8");
+        if (!enable_sage || enable_sage[0] != '1')
+            return 0;
         if (!opt.use_vulkan_compute || !vkdev || !opt.use_bf16_storage || !opt.use_cooperative_matrix)
             return 0;
 

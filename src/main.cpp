@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -15,6 +16,7 @@ static void print_usage()
         "Options:\n"
         "  -m <dir>        Model directory (converted by flux3-convert)\n"
         "  -p <prompt>     Text prompt\n"
+        "  -P <file>       Read UTF-8 prompt from file\n"
         "  -o <path>       Output image path (.png / .jpg / .webp)\n"
         "  -i <path>       Reference image path for editing (repeatable, up to 10)\n"
         "  -s <WxH>        Output size (e.g. 1024x1024; default 1024x1024 for T2I, ref canvas for Edit)\n"
@@ -41,6 +43,18 @@ int main(int argc, char** argv)
             cfg.model_dir = argv[++i];
         else if (arg == "-p" && i + 1 < argc)
             params.prompt = argv[++i];
+        else if ((arg == "-P" || arg == "--prompt-file") && i + 1 < argc)
+        {
+            std::ifstream pf(argv[++i], std::ios::binary);
+            if (!pf)
+            {
+                std::fprintf(stderr, "Failed to read prompt file: %s\n", argv[i]);
+                return 1;
+            }
+            params.prompt.assign((std::istreambuf_iterator<char>(pf)), std::istreambuf_iterator<char>());
+            while (!params.prompt.empty() && (params.prompt.back() == '\n' || params.prompt.back() == '\r'))
+                params.prompt.pop_back();
+        }
         else if (arg == "-o" && i + 1 < argc)
             out_path = argv[++i];
         else if (arg == "-i" && i + 1 < argc)

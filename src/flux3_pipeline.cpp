@@ -455,7 +455,19 @@ bool Flux3Pipeline::generate(
     const bool has_cond = !params.ref_images.empty();
     const int steps = params.steps > 0 ? params.steps : 16;
 
+    // Query GPU heap budget (MiB) once so 12 GB GPUs (e.g. RTX 3060 under WDDM) never
+    // pin Q8/Q8_SQ TE (3.8 GB) + DiT (5.5 GB) + untiled VAE (2.5 GB) simultaneously.
+    uint32_t vram_budget_mib = 0;
+#if NCNN_VULKAN
+    if (cfg_.gpu_id >= 0 && cfg_.gpu_id < ncnn::get_gpu_count())
+        vram_budget_mib = ncnn::get_gpu_device(cfg_.gpu_id)->get_heap_budget();
+#endif
+    const bool tight_vram = cfg_.low_vram || (vram_budget_mib > 0 && vram_budget_mib < 15000u);
+
     // 1. Encode Prompt
+    // On <= 12 GB GPUs, never hold resident DiT (5.5 GB) alongside Q8/Q8_SQ TE (3.8 GB) during prompt encoding.
+    if (tight_vram && dit_base_loaded_)
+        unload_dit();
     ncnn::Mat prompt_embeds;
     {
         const auto t0 = Clock::now();
@@ -464,7 +476,7 @@ bool Flux3Pipeline::generate(
         debug_mat_stats("prompt_embeds", prompt_embeds);
         timings.text_encoder_ms = elapsed_ms(t0);
     }
-    if (cfg_.low_vram)
+    if (tight_vram)
         unload_text_encoder();
 
     if (cancel_requested_.load(std::memory_order_relaxed))
@@ -514,7 +526,7 @@ bool Flux3Pipeline::generate(
         cond_cos = concat_rope_seq(ref_cos_list);
         cond_sin = concat_rope_seq(ref_sin_list);
 
-        if (cfg_.low_vram)
+        if (tight_vram)
             vae_.unload_encoder();
         timings.vae_encoder_ms = elapsed_ms(t0);
     }
@@ -526,7 +538,9 @@ bool Flux3Pipeline::generate(
 
     const int hr_lw = out_w / 16;
     const int hr_lh = out_h / 16;
-    const bool use_progressive_hr = (!has_cond) && ((long long)out_w * out_h > 1024LL * 1024LL);
+    // Generate up to ~1.64 MP (1280x1280, covering 896x1184, 1024x1280, 1344x768) natively in one pass;
+    // only engage the pixel-space HR pyramid for genuine 2K/4K targets to avoid unnecessary VAE round-trip softening.
+    const bool use_progressive_hr = (!has_cond) && ((long long)out_w * out_h > 1280LL * 1280LL);
 
     int lw = hr_lw;
     int lh = hr_lh;
@@ -1200,7 +1214,9 @@ bool Flux3Pipeline::generate(
             ncnn::Mat cur_lat = latents;
             int cur_lh = lh;
             int cur_lw = lw;
-            const std::vector<float> ref_sigmas = { 0.38f, 0.22f, 0.09f, 0.0f };
+            // Gentler 4-step Flow-Map HR refinement (s0=0.28) preserves fine eye/iris sharpness from the base pass
+            // while still synthesizing crisp 2K/4K skin pores and hair strands.
+            const std::vector<float> ref_sigmas = { 0.28f, 0.19f, 0.10f, 0.04f, 0.0f };
             const int ref_steps = (int)ref_sigmas.size() - 1;
             std::vector<StepModulations> ref_mods;
             time_mod_.compute_all(ref_sigmas, false, ref_mods);
@@ -1671,14 +1687,14 @@ bool Flux3Pipeline::generate(
         if (!vae_.load_decoder(cfg_.model_dir, cfg_.gpu_id, cfg_.num_threads, err))
             return false;
 
-        const bool use_tiled = cfg_.low_vram || ((long long)out_w * out_h > 1024LL * 1024LL);
+        const bool use_tiled = tight_vram || ((long long)out_w * out_h > 1024LL * 1024LL);
         if (!vae_.decode_from_tokens(latents, lh, lw, out_rgb, use_tiled, err))
             return false;
 
         if (has_cond && !user_specified_size && ref_crop.valid)
             out_rgb = crop_rgb_image(out_rgb, ref_crop);
 
-        if (cfg_.low_vram || !cfg_.keep_resident)
+        if (tight_vram || !cfg_.keep_resident)
             vae_.unload_decoder();
         timings.vae_decoder_ms = elapsed_ms(t0);
     }

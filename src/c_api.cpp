@@ -229,8 +229,16 @@ QI_API int32_t qi_engine_generate(
     base_params.prompt = request->prompt;
     base_params.width = request->width;
     base_params.height = request->height;
-    base_params.steps = request->steps > 0 ? request->steps : 12;
-    base_params.cache_interval = (base_params.steps >= 10) ? 2 : 1;
+    base_params.steps = request->steps > 0 ? request->steps : 16;
+    // Default to full denoising steps (cache_interval=1) for maximum photorealism;
+    // allow explicit opt-in via FLUX3_CACHE_INTERVAL for latency-first workloads.
+    base_params.cache_interval = 1;
+    if (const char* env_ci = std::getenv("FLUX3_CACHE_INTERVAL"))
+    {
+        const int parsed = std::atoi(env_ci);
+        if (parsed >= 1)
+            base_params.cache_interval = parsed;
+    }
 
     // Load reference images from file paths
     if (request->ref_images && request->ref_image_count > 0)
