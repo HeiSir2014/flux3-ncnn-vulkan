@@ -358,7 +358,14 @@ QI_API int32_t qi_engine_generate(
         ncnn::Mat out_rgb;
         flux3::Timings t;
         std::string err;
+        auto step_t0 = std::chrono::steady_clock::now();
         bool ok = engine->pipe.generate(p, out_rgb, t, err, [&](int step, int total) {
+            const auto now = std::chrono::steady_clock::now();
+            const double step_ms = std::chrono::duration<double, std::milli>(now - step_t0).count();
+            step_t0 = now;
+            char sbuf[128];
+            std::snprintf(sbuf, sizeof(sbuf), "step %d/%d img=%d/%d ms=%.1f", step, total, b + 1, batch, step_ms);
+            emit_log(QI_LOG_INFO, "flux3", sbuf);
             if (progress_cb)
                 progress_cb(b * total + step, batch * total, user_data);
         });

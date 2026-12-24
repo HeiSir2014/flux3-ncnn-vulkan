@@ -1351,6 +1351,8 @@ bool Flux3Pipeline::generate(
                 h_txt_vk.release();
                 h_img_vk.release();
                 h_cond_vk.release();
+                if (tight_vram && has_cond && (seq_img + seq_cond) > 6000)
+                    scratch_alloc->clear();
 
                 seg_ctx_.seq_txt = seq_txt;
                 seg_ctx_.seq_txt_img = seq_txt + seq_img;
@@ -1479,6 +1481,9 @@ bool Flux3Pipeline::generate(
                     }
                     if (do_prof) p_head += elapsed_ms(ts);
                 }
+                out_joint_vk.release();
+                if (tight_vram && has_cond && (seq_img + seq_cond) > 6000)
+                    scratch_alloc->clear();
 
                 if (progress_cb)
                     progress_cb(step + 1, steps);
@@ -2130,6 +2135,12 @@ bool Flux3Pipeline::generate(
         else
         {
             dit_guard.should_unload = false;
+            // On <= 12 GB GPUs, drop early_cond_ (587 MB) after Edit finishes so resident T2I keeps headroom
+            if (tight_vram && dit_cond_loaded_)
+            {
+                early_cond_.clear();
+                dit_cond_loaded_ = false;
+            }
         }
         timings.transformer_ms = elapsed_ms(t0);
     }
