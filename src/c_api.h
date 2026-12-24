@@ -92,6 +92,17 @@ typedef struct qi_generate_result
     qi_timings_t timings;
 } qi_generate_result_t;
 
+typedef struct qi_encode_result
+{
+    int32_t status_code;          // 0 = OK, non-zero = error
+    char* error_message;          // NULL on success
+    uint8_t* condition_data;      // Serialized FXC1 condition blob
+    size_t condition_size;
+    char* condition_key;          // Deterministic cache key for L2 reuse
+    int32_t is_edit;              // 0 = T2I, 1 = Edit
+    qi_timings_t timings;
+} qi_encode_result_t;
+
 typedef enum qi_log_level
 {
     QI_LOG_DEBUG = 0,
@@ -120,6 +131,20 @@ QI_API int32_t qi_engine_generate(
 
 QI_API void qi_result_free(qi_generate_result_t* result);
 QI_API void qi_generate_result_free(qi_generate_result_t* result);
+
+QI_API int32_t qi_engine_encode_condition(
+    qi_engine_t* engine,
+    const qi_generate_request_t* request,
+    qi_encode_result_t* out_result
+);
+
+QI_API void qi_encode_result_free(qi_encode_result_t* result);
+
+QI_API int32_t qi_engine_has_condition(
+    qi_engine_t* engine,
+    const char* condition_key,
+    int32_t is_edit
+);
 
 #ifdef __cplusplus
 }

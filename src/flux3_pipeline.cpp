@@ -340,12 +340,396 @@ void Flux3Pipeline::unload_dit()
     dit_cond_loaded_ = false;
 }
 
+static constexpr size_t kMaxCachedConditions = 4;
+
+static void append_u32(std::vector<uint8_t>& buf, uint32_t v)
+{
+    uint8_t b[4] = {
+        static_cast<uint8_t>(v & 0xFFu),
+        static_cast<uint8_t>((v >> 8) & 0xFFu),
+        static_cast<uint8_t>((v >> 16) & 0xFFu),
+        static_cast<uint8_t>((v >> 24) & 0xFFu),
+    };
+    buf.insert(buf.end(), b, b + 4);
+}
+
+static void append_i32(std::vector<uint8_t>& buf, int32_t v)
+{
+    append_u32(buf, static_cast<uint32_t>(v));
+}
+
+static bool read_u32(const uint8_t* data, size_t size, size_t& off, uint32_t& out)
+{
+    if (off + 4 > size) return false;
+    out = static_cast<uint32_t>(data[off])
+        | (static_cast<uint32_t>(data[off + 1]) << 8)
+        | (static_cast<uint32_t>(data[off + 2]) << 16)
+        | (static_cast<uint32_t>(data[off + 3]) << 24);
+    off += 4;
+    return true;
+}
+
+static bool read_i32(const uint8_t* data, size_t size, size_t& off, int32_t& out)
+{
+    uint32_t u = 0;
+    if (!read_u32(data, size, off, u)) return false;
+    out = static_cast<int32_t>(u);
+    return true;
+}
+
+static void append_mat_f32(std::vector<uint8_t>& buf, const ncnn::Mat& m)
+{
+    if (m.empty()) return;
+    const size_t row_bytes = static_cast<size_t>(m.w) * sizeof(float);
+    const size_t old_sz = buf.size();
+    buf.resize(old_sz + row_bytes * static_cast<size_t>(m.h));
+    uint8_t* dst = buf.data() + old_sz;
+    for (int r = 0; r < m.h; ++r)
+    {
+        std::memcpy(dst + static_cast<size_t>(r) * row_bytes, m.row(r), row_bytes);
+    }
+}
+
+static bool read_mat_f32(const uint8_t* data, size_t size, size_t& off, int w, int h, ncnn::Mat& out)
+{
+    if (w <= 0 || h <= 0) return false;
+    const size_t total_floats = static_cast<size_t>(w) * static_cast<size_t>(h);
+    if (total_floats / static_cast<size_t>(w) != static_cast<size_t>(h)) return false;
+    const size_t total_bytes = total_floats * sizeof(float);
+    if (total_bytes / sizeof(float) != total_floats || off + total_bytes > size) return false;
+    out.create(w, h);
+    if (out.empty()) return false;
+    const size_t row_bytes = static_cast<size_t>(w) * sizeof(float);
+    for (int r = 0; r < h; ++r)
+    {
+        std::memcpy(out.row(r), data + off + static_cast<size_t>(r) * row_bytes, row_bytes);
+    }
+    off += total_bytes;
+    return true;
+}
+
+static bool serialize_fxc1(const CachedCondition& cond, std::vector<uint8_t>& out_blob, std::string& err)
+{
+    if (cond.prompt_embeds.empty() || cond.prompt_embeds.dims != 2)
+    {
+        err = "cannot serialize empty prompt_embeds";
+        return false;
+    }
+    if (cond.is_edit && (cond.cond_tokens.empty() || cond.cond_tokens.dims != 2 || cond.ref_dims.empty()))
+    {
+        err = "cannot serialize incomplete edit condition";
+        return false;
+    }
+
+    const size_t prompt_bytes = static_cast<size_t>(cond.prompt_embeds.w) * static_cast<size_t>(cond.prompt_embeds.h) * sizeof(float);
+    const size_t cond_bytes = cond.is_edit
+        ? static_cast<size_t>(cond.cond_tokens.w) * static_cast<size_t>(cond.cond_tokens.h) * sizeof(float)
+        : 0u;
+    out_blob.clear();
+    out_blob.reserve(64u + cond.ref_dims.size() * 8u + prompt_bytes + cond_bytes);
+
+    out_blob.push_back('F');
+    out_blob.push_back('X');
+    out_blob.push_back('C');
+    out_blob.push_back('1');
+    append_u32(out_blob, 1u);
+    const uint32_t flags = (cond.is_edit ? 1u : 0u) | (cond.ref_crop.valid ? 2u : 0u);
+    append_u32(out_blob, flags);
+    append_i32(out_blob, cond.prompt_embeds.w);
+    append_i32(out_blob, cond.prompt_embeds.h);
+    append_i32(out_blob, cond.is_edit ? cond.cond_tokens.w : 0);
+    append_i32(out_blob, cond.is_edit ? cond.cond_tokens.h : 0);
+    append_i32(out_blob, cond.default_out_w);
+    append_i32(out_blob, cond.default_out_h);
+    append_i32(out_blob, cond.ref_crop.left);
+    append_i32(out_blob, cond.ref_crop.top);
+    append_i32(out_blob, cond.ref_crop.right);
+    append_i32(out_blob, cond.ref_crop.bottom);
+    append_u32(out_blob, static_cast<uint32_t>(cond.ref_dims.size()));
+    for (const auto& rd : cond.ref_dims)
+    {
+        append_i32(out_blob, rd.first);
+        append_i32(out_blob, rd.second);
+    }
+    append_mat_f32(out_blob, cond.prompt_embeds);
+    if (cond.is_edit)
+        append_mat_f32(out_blob, cond.cond_tokens);
+    return true;
+}
+
+static bool deserialize_fxc1(
+    const uint8_t* data,
+    size_t size,
+    const std::string& key,
+    CachedCondition& out_cond,
+    std::string& err
+)
+{
+    if (!data || size < 56u)
+    {
+        err = "FXC1 condition blob is too small";
+        return false;
+    }
+    if (data[0] != 'F' || data[1] != 'X' || data[2] != 'C' || data[3] != '1')
+    {
+        err = "invalid FXC1 condition magic";
+        return false;
+    }
+    size_t off = 4;
+    uint32_t version = 0, flags = 0, num_refs = 0;
+    int32_t pw = 0, ph = 0, cw = 0, ch = 0, def_w = 0, def_h = 0;
+    int32_t cl = 0, ct = 0, cr = 0, cb = 0;
+    if (!read_u32(data, size, off, version) ||
+        !read_u32(data, size, off, flags) ||
+        !read_i32(data, size, off, pw) ||
+        !read_i32(data, size, off, ph) ||
+        !read_i32(data, size, off, cw) ||
+        !read_i32(data, size, off, ch) ||
+        !read_i32(data, size, off, def_w) ||
+        !read_i32(data, size, off, def_h) ||
+        !read_i32(data, size, off, cl) ||
+        !read_i32(data, size, off, ct) ||
+        !read_i32(data, size, off, cr) ||
+        !read_i32(data, size, off, cb) ||
+        !read_u32(data, size, off, num_refs))
+    {
+        err = "truncated FXC1 header";
+        return false;
+    }
+    if (version != 1u)
+    {
+        err = "unsupported FXC1 version";
+        return false;
+    }
+    if (pw <= 0 || ph <= 0 || pw > 65536 || ph > 16384 || num_refs > 10u)
+    {
+        err = "invalid FXC1 dimensions";
+        return false;
+    }
+
+    CachedCondition cond;
+    cond.key = key;
+    cond.is_edit = (flags & 1u) != 0;
+    cond.default_out_w = def_w;
+    cond.default_out_h = def_h;
+    cond.ref_crop.left = cl;
+    cond.ref_crop.top = ct;
+    cond.ref_crop.right = cr;
+    cond.ref_crop.bottom = cb;
+    cond.ref_crop.valid = (flags & 2u) != 0;
+
+    cond.ref_dims.reserve(num_refs);
+    int64_t expected_cond_h = 0;
+    for (uint32_t i = 0; i < num_refs; ++i)
+    {
+        int32_t rlh = 0, rlw = 0;
+        if (!read_i32(data, size, off, rlh) || !read_i32(data, size, off, rlw) || rlh <= 0 || rlw <= 0)
+        {
+            err = "invalid FXC1 ref_dims";
+            return false;
+        }
+        cond.ref_dims.emplace_back(rlh, rlw);
+        expected_cond_h += static_cast<int64_t>(rlh) * static_cast<int64_t>(rlw);
+    }
+
+    if (!read_mat_f32(data, size, off, pw, ph, cond.prompt_embeds))
+    {
+        err = "truncated FXC1 prompt_embeds";
+        return false;
+    }
+
+    if (cond.is_edit)
+    {
+        if (cw != 128 || ch <= 0 || num_refs == 0 || expected_cond_h != static_cast<int64_t>(ch))
+        {
+            err = "invalid FXC1 edit condition shape";
+            return false;
+        }
+        if (!read_mat_f32(data, size, off, cw, ch, cond.cond_tokens))
+        {
+            err = "truncated FXC1 cond_tokens";
+            return false;
+        }
+        std::vector<ncnn::Mat> ref_cos_list, ref_sin_list;
+        ref_cos_list.reserve(num_refs);
+        ref_sin_list.reserve(num_refs);
+        for (size_t idx = 0; idx < cond.ref_dims.size(); ++idx)
+        {
+            ncnn::Mat rcos, rsin;
+            compute_flux3_image_rope(
+                cond.ref_dims[idx].first,
+                cond.ref_dims[idx].second,
+                -(1 + static_cast<int>(idx)),
+                rcos,
+                rsin,
+                0.5f
+            );
+            ref_cos_list.push_back(std::move(rcos));
+            ref_sin_list.push_back(std::move(rsin));
+        }
+        cond.cond_cos = concat_rope_seq(ref_cos_list);
+        cond.cond_sin = concat_rope_seq(ref_sin_list);
+    }
+
+    out_cond = std::move(cond);
+    return true;
+}
+
 void Flux3Pipeline::unload_all()
 {
     unload_text_encoder();
     unload_dit();
     vae_.unload_all();
     time_mod_.unload();
+    condition_cache_.clear();
+}
+
+const CachedCondition* Flux3Pipeline::find_cached_condition(const std::string& key, bool is_edit) const
+{
+    if (key.empty()) return nullptr;
+    for (const auto& entry : condition_cache_)
+    {
+        if (entry.key == key && entry.is_edit == is_edit)
+            return &entry;
+    }
+    return nullptr;
+}
+
+void Flux3Pipeline::store_cached_condition(CachedCondition cond)
+{
+    if (cond.key.empty()) return;
+    for (auto it = condition_cache_.begin(); it != condition_cache_.end(); ++it)
+    {
+        if (it->key == cond.key && it->is_edit == cond.is_edit)
+        {
+            condition_cache_.erase(it);
+            break;
+        }
+    }
+    if (condition_cache_.size() >= kMaxCachedConditions)
+        condition_cache_.erase(condition_cache_.begin());
+    condition_cache_.push_back(std::move(cond));
+}
+
+bool Flux3Pipeline::has_condition(const std::string& condition_key, bool is_edit) const
+{
+    return find_cached_condition(condition_key, is_edit) != nullptr;
+}
+
+bool Flux3Pipeline::encode_condition(
+    const GenerateParams& params,
+    const std::string& condition_key,
+    std::vector<uint8_t>& out_blob,
+    bool& out_is_edit,
+    bool& out_cache_hit,
+    Timings& timings,
+    std::string& err
+)
+{
+    cancel_requested_.store(false, std::memory_order_relaxed);
+    timings = Timings{};
+    out_cache_hit = false;
+    const auto t_total = Clock::now();
+
+    const bool has_cond = !params.ref_images.empty();
+    out_is_edit = has_cond;
+
+    if (!condition_key.empty())
+    {
+        if (const CachedCondition* cached = find_cached_condition(condition_key, has_cond))
+        {
+            if (!serialize_fxc1(*cached, out_blob, err))
+                return false;
+            out_cache_hit = true;
+            timings.total_ms = elapsed_ms(t_total);
+            return true;
+        }
+    }
+
+    uint32_t vram_budget_mib = 0;
+#if NCNN_VULKAN
+    if (cfg_.gpu_id >= 0 && cfg_.gpu_id < ncnn::get_gpu_count())
+        vram_budget_mib = ncnn::get_gpu_device(cfg_.gpu_id)->get_heap_budget();
+#endif
+    const bool tight_vram = cfg_.low_vram || (vram_budget_mib > 0 && vram_budget_mib < 15000u);
+
+    // If this node previously loaded DiT locally and VRAM is tight, free DiT before TE;
+    // keep text_encoder_ hot-resident on dedicated encoder nodes (e.g. Apple Silicon Mac Mini).
+    if (tight_vram && dit_base_loaded_)
+        unload_dit();
+
+    CachedCondition cond;
+    cond.key = condition_key;
+    cond.is_edit = has_cond;
+
+    {
+        const auto t0 = Clock::now();
+        if (!encode_prompt(params.prompt, cond.prompt_embeds, err))
+            return false;
+        debug_mat_stats("prompt_embeds", cond.prompt_embeds);
+        timings.text_encoder_ms = elapsed_ms(t0);
+    }
+
+    if (cancel_requested_.load(std::memory_order_relaxed))
+    {
+        err = "cancelled";
+        return false;
+    }
+
+    if (has_cond)
+    {
+        const auto t0 = Clock::now();
+        std::vector<ncnn::Mat> processed_refs;
+        preprocess_reference_images(params.ref_images, processed_refs, cond.ref_crop);
+        if (!processed_refs.empty())
+        {
+            cond.default_out_w = processed_refs[0].w;
+            cond.default_out_h = processed_refs[0].h;
+        }
+
+        if (!vae_.load_encoder(cfg_.model_dir, cfg_.gpu_id, cfg_.num_threads, err))
+            return false;
+
+        std::vector<ncnn::Mat> ref_tok_list, ref_cos_list, ref_sin_list;
+        for (size_t idx = 0; idx < processed_refs.size(); ++idx)
+        {
+            if (cancel_requested_.load(std::memory_order_relaxed))
+            {
+                err = "cancelled";
+                return false;
+            }
+            ncnn::Mat rtok;
+            int rlh = 0, rlw = 0;
+            if (!vae_.encode_to_tokens(processed_refs[idx], rtok, rlh, rlw, err))
+                return false;
+            ncnn::Mat rcos, rsin;
+            compute_flux3_image_rope(rlh, rlw, -(1 + static_cast<int>(idx)), rcos, rsin, 0.5f);
+            cond.ref_dims.emplace_back(rlh, rlw);
+            ref_tok_list.push_back(std::move(rtok));
+            ref_cos_list.push_back(std::move(rcos));
+            ref_sin_list.push_back(std::move(rsin));
+        }
+
+        cond.cond_tokens = concat_tokens_seq(ref_tok_list);
+        cond.cond_cos = concat_rope_seq(ref_cos_list);
+        cond.cond_sin = concat_rope_seq(ref_sin_list);
+
+        if (cfg_.low_vram || !cfg_.keep_resident)
+            vae_.unload_encoder();
+        timings.vae_encoder_ms = elapsed_ms(t0);
+    }
+
+    if (!serialize_fxc1(cond, out_blob, err))
+        return false;
+
+    if (cfg_.keep_resident && !condition_key.empty())
+        store_cached_condition(std::move(cond));
+
+    if (!cfg_.keep_resident || cfg_.low_vram)
+        unload_text_encoder();
+
+    timings.total_ms = elapsed_ms(t_total);
+    return true;
 }
 
 bool Flux3Pipeline::is_loaded() const
@@ -452,7 +836,12 @@ bool Flux3Pipeline::generate(
     timings = Timings{};
     const auto t_total = Clock::now();
 
-    const bool has_cond = !params.ref_images.empty();
+    const bool has_precomputed_blob =
+        (params.precomputed_condition_data != nullptr && params.precomputed_condition_size > 0);
+    const bool has_precomputed_key = !params.precomputed_condition_key.empty();
+    const bool use_precomputed = has_precomputed_blob || has_precomputed_key;
+
+    bool has_cond = use_precomputed ? params.precomputed_condition_is_edit : !params.ref_images.empty();
     const int steps = params.steps > 0 ? params.steps : 16;
 
     // Query GPU heap budget (MiB) once so 12 GB GPUs (e.g. RTX 3060 under WDDM) never
@@ -464,28 +853,7 @@ bool Flux3Pipeline::generate(
 #endif
     const bool tight_vram = cfg_.low_vram || (vram_budget_mib > 0 && vram_budget_mib < 15000u);
 
-    // 1. Encode Prompt
-    // On <= 12 GB GPUs, never hold resident DiT (5.5 GB) alongside Q8/Q8_SQ TE (3.8 GB) during prompt encoding.
-    if (tight_vram && dit_base_loaded_)
-        unload_dit();
     ncnn::Mat prompt_embeds;
-    {
-        const auto t0 = Clock::now();
-        if (!encode_prompt(params.prompt, prompt_embeds, err))
-            return false;
-        debug_mat_stats("prompt_embeds", prompt_embeds);
-        timings.text_encoder_ms = elapsed_ms(t0);
-    }
-    if (tight_vram)
-        unload_text_encoder();
-
-    if (cancel_requested_.load(std::memory_order_relaxed))
-    {
-        err = "cancelled";
-        return false;
-    }
-
-    // 2. Encode Reference Images (if Edit mode)
     ReferenceCrop ref_crop;
     ncnn::Mat cond_tokens;
     ncnn::Mat cond_cos, cond_sin;
@@ -493,42 +861,122 @@ bool Flux3Pipeline::generate(
     int out_h = params.height;
     const bool user_specified_size = (out_w > 0 && out_h > 0);
 
-    if (has_cond)
+    if (use_precomputed)
     {
-        const auto t0 = Clock::now();
-        std::vector<ncnn::Mat> processed_refs;
-        preprocess_reference_images(params.ref_images, processed_refs, ref_crop);
+        // Decoupled denoise path: skip TE & VAE encoder completely so 5.5 GB Q8_SQ DiT stays
+        // permanently hot-resident in 12 GB VRAM without TE <-> DiT eviction cycles!
+        if (tight_vram && te_loaded_)
+            unload_text_encoder();
 
-        if (!user_specified_size && !processed_refs.empty())
+        CachedCondition decoded;
+        const CachedCondition* active_cond = nullptr;
+        if (has_precomputed_blob)
         {
-            out_w = processed_refs[0].w;
-            out_h = processed_refs[0].h;
-        }
-
-        if (!vae_.load_encoder(cfg_.model_dir, cfg_.gpu_id, cfg_.num_threads, err))
-            return false;
-
-        std::vector<ncnn::Mat> ref_tok_list, ref_cos_list, ref_sin_list;
-        for (size_t idx = 0; idx < processed_refs.size(); ++idx)
-        {
-            ncnn::Mat rtok;
-            int rlh = 0, rlw = 0;
-            if (!vae_.encode_to_tokens(processed_refs[idx], rtok, rlh, rlw, err))
+            if (!deserialize_fxc1(
+                    params.precomputed_condition_data,
+                    params.precomputed_condition_size,
+                    params.precomputed_condition_key,
+                    decoded,
+                    err))
+            {
                 return false;
-            ncnn::Mat rcos, rsin;
-            compute_flux3_image_rope(rlh, rlw, -(1 + (int)idx), rcos, rsin, 0.5f);
-            ref_tok_list.push_back(std::move(rtok));
-            ref_cos_list.push_back(std::move(rcos));
-            ref_sin_list.push_back(std::move(rsin));
+            }
+            has_cond = decoded.is_edit;
+            if (cfg_.keep_resident && !params.precomputed_condition_key.empty())
+            {
+                store_cached_condition(std::move(decoded));
+                active_cond = find_cached_condition(params.precomputed_condition_key, has_cond);
+            }
+            else
+            {
+                active_cond = &decoded;
+            }
+        }
+        else
+        {
+            active_cond = find_cached_condition(params.precomputed_condition_key, has_cond);
+            if (!active_cond)
+            {
+                err = "precomputed condition key not found in local cache";
+                return false;
+            }
         }
 
-        cond_tokens = concat_tokens_seq(ref_tok_list);
-        cond_cos = concat_rope_seq(ref_cos_list);
-        cond_sin = concat_rope_seq(ref_sin_list);
-
+        prompt_embeds = active_cond->prompt_embeds;
+        has_cond = active_cond->is_edit;
+        if (has_cond)
+        {
+            cond_tokens = active_cond->cond_tokens;
+            cond_cos = active_cond->cond_cos;
+            cond_sin = active_cond->cond_sin;
+            ref_crop = active_cond->ref_crop;
+            if (!user_specified_size && active_cond->default_out_w > 0 && active_cond->default_out_h > 0)
+            {
+                out_w = active_cond->default_out_w;
+                out_h = active_cond->default_out_h;
+            }
+        }
+    }
+    else
+    {
+        // 1. Encode Prompt locally
+        // On <= 12 GB GPUs, never hold resident DiT (5.5 GB) alongside Q8/Q8_SQ TE (3.8 GB) during prompt encoding.
+        if (tight_vram && dit_base_loaded_)
+            unload_dit();
+        {
+            const auto t0 = Clock::now();
+            if (!encode_prompt(params.prompt, prompt_embeds, err))
+                return false;
+            debug_mat_stats("prompt_embeds", prompt_embeds);
+            timings.text_encoder_ms = elapsed_ms(t0);
+        }
         if (tight_vram)
-            vae_.unload_encoder();
-        timings.vae_encoder_ms = elapsed_ms(t0);
+            unload_text_encoder();
+
+        if (cancel_requested_.load(std::memory_order_relaxed))
+        {
+            err = "cancelled";
+            return false;
+        }
+
+        // 2. Encode Reference Images locally (if Edit mode)
+        if (has_cond)
+        {
+            const auto t0 = Clock::now();
+            std::vector<ncnn::Mat> processed_refs;
+            preprocess_reference_images(params.ref_images, processed_refs, ref_crop);
+
+            if (!user_specified_size && !processed_refs.empty())
+            {
+                out_w = processed_refs[0].w;
+                out_h = processed_refs[0].h;
+            }
+
+            if (!vae_.load_encoder(cfg_.model_dir, cfg_.gpu_id, cfg_.num_threads, err))
+                return false;
+
+            std::vector<ncnn::Mat> ref_tok_list, ref_cos_list, ref_sin_list;
+            for (size_t idx = 0; idx < processed_refs.size(); ++idx)
+            {
+                ncnn::Mat rtok;
+                int rlh = 0, rlw = 0;
+                if (!vae_.encode_to_tokens(processed_refs[idx], rtok, rlh, rlw, err))
+                    return false;
+                ncnn::Mat rcos, rsin;
+                compute_flux3_image_rope(rlh, rlw, -(1 + (int)idx), rcos, rsin, 0.5f);
+                ref_tok_list.push_back(std::move(rtok));
+                ref_cos_list.push_back(std::move(rcos));
+                ref_sin_list.push_back(std::move(rsin));
+            }
+
+            cond_tokens = concat_tokens_seq(ref_tok_list);
+            cond_cos = concat_rope_seq(ref_cos_list);
+            cond_sin = concat_rope_seq(ref_sin_list);
+
+            if (tight_vram)
+                vae_.unload_encoder();
+            timings.vae_encoder_ms = elapsed_ms(t0);
+        }
     }
 
     if (out_w <= 0) out_w = 1024;

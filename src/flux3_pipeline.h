@@ -33,6 +33,24 @@ struct GenerateParams {
     int cache_interval = 1; // TaylorSeer single_blocks cache stride: 1=off, 2=fast, 3=ultra
     uint64_t seed = 42;
     std::vector<ncnn::Mat> ref_images; // packed RGB u8, 0..10 images
+    // Optional precomputed FXC1 condition blob / cache key from a remote encoder worker
+    const uint8_t* precomputed_condition_data = nullptr;
+    size_t precomputed_condition_size = 0;
+    std::string precomputed_condition_key;
+    bool precomputed_condition_is_edit = false;
+};
+
+struct CachedCondition {
+    std::string key;
+    bool is_edit = false;
+    ncnn::Mat prompt_embeds;
+    ncnn::Mat cond_tokens;
+    ncnn::Mat cond_cos;
+    ncnn::Mat cond_sin;
+    std::vector<std::pair<int, int>> ref_dims; // (rlh, rlw) per reference image
+    int default_out_w = 0;
+    int default_out_h = 0;
+    ReferenceCrop ref_crop;
 };
 
 struct Timings {
@@ -55,6 +73,18 @@ public:
     bool is_loaded() const;
     void request_cancel() { cancel_requested_.store(true, std::memory_order_relaxed); }
 
+    bool encode_condition(
+        const GenerateParams& params,
+        const std::string& condition_key,
+        std::vector<uint8_t>& out_blob,
+        bool& out_is_edit,
+        bool& out_cache_hit,
+        Timings& timings,
+        std::string& err
+    );
+
+    bool has_condition(const std::string& condition_key, bool is_edit) const;
+
     bool generate(
         const GenerateParams& params,
         ncnn::Mat& out_rgb,
@@ -72,6 +102,8 @@ private:
 
     bool encode_prompt(const std::string& prompt, ncnn::Mat& prompt_embeds, std::string& err);
     void configure_quant_net(ncnn::Net& net);
+    const CachedCondition* find_cached_condition(const std::string& key, bool is_edit) const;
+    void store_cached_condition(CachedCondition cond);
 
     EngineConfig cfg_;
     std::atomic<bool> cancel_requested_{false};
@@ -95,6 +127,7 @@ private:
 #endif
 
     Flux2Vae vae_;
+    std::vector<CachedCondition> condition_cache_;
 };
 
 } // namespace flux3

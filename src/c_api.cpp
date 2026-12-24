@@ -137,6 +137,48 @@ bool encode_image_to_memory(const ncnn::Mat& rgb, const std::string& ext, std::v
     return ok;
 }
 
+bool load_ref_images_from_request(
+    const qi_generate_request_t* request,
+    std::vector<ncnn::Mat>& out_refs,
+    std::string& err
+)
+{
+    if (request->ref_images && request->ref_image_count > 0)
+    {
+        for (int i = 0; i < request->ref_image_count && out_refs.size() < 10; ++i)
+        {
+            if (!request->ref_images[i] || !request->ref_images[i][0]) continue;
+            ncnn::Mat img;
+            if (!load_image_from_path(request->ref_images[i], img))
+            {
+                err = std::string("failed to load ref_image: ") + request->ref_images[i];
+                return false;
+            }
+            out_refs.push_back(std::move(img));
+        }
+    }
+
+    if (request->ref_image_buffers && request->ref_image_buffer_count > 0)
+    {
+        for (int i = 0; i < request->ref_image_buffer_count && out_refs.size() < 10; ++i)
+        {
+            const auto& bv = request->ref_image_buffers[i];
+            if (!bv.data || bv.size == 0) continue;
+            const std::string tmp = make_temp_path(sniff_image_ext(bv.data, bv.size));
+            ncnn::Mat img;
+            bool ok = write_file_bytes(tmp, bv.data, bv.size) && load_image_from_path(tmp, img);
+            std::remove(tmp.c_str());
+            if (!ok)
+            {
+                err = "failed to decode ref_image_buffer";
+                return false;
+            }
+            out_refs.push_back(std::move(img));
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 struct qi_engine {
@@ -165,7 +207,8 @@ QI_API qi_engine_t* qi_engine_create(const qi_engine_config_t* config, char* err
     flux3::EngineConfig cfg;
     cfg.model_dir = config->model_dir;
     cfg.gpu_id = config->gpu_id;
-    cfg.low_vram = config->low_vram != 0;
+    // Match qwenimage_c convention: <0 = auto (VRAM budget), 0 = off, >0 = force low_vram
+    cfg.low_vram = config->low_vram > 0;
     cfg.num_threads = config->num_threads > 0 ? config->num_threads : 4;
     cfg.keep_resident = config->keep_resident != 0;
 
@@ -216,7 +259,13 @@ QI_API int32_t qi_engine_generate(
     if (!out_result) return -1;
     std::memset(out_result, 0, sizeof(*out_result));
 
-    if (!engine || !request || !request->prompt)
+    const bool has_precomputed_blob =
+        (request && request->precomputed_condition_data && request->precomputed_condition_size > 0);
+    const bool has_precomputed_key =
+        (request && request->precomputed_condition_key && request->precomputed_condition_key[0]);
+    const bool has_precomputed = has_precomputed_blob || has_precomputed_key;
+
+    if (!engine || !request || (!has_precomputed && !request->prompt))
     {
         out_result->status_code = -1;
         out_result->error_message = dup_cstr("invalid engine or request");
@@ -226,7 +275,7 @@ QI_API int32_t qi_engine_generate(
     std::lock_guard<std::mutex> lock(engine->mu);
 
     flux3::GenerateParams base_params;
-    base_params.prompt = request->prompt;
+    base_params.prompt = request->prompt ? request->prompt : "";
     base_params.width = request->width;
     base_params.height = request->height;
     base_params.steps = request->steps > 0 ? request->steps : 16;
@@ -240,41 +289,21 @@ QI_API int32_t qi_engine_generate(
             base_params.cache_interval = parsed;
     }
 
-    // Load reference images from file paths
-    if (request->ref_images && request->ref_image_count > 0)
+    if (has_precomputed)
     {
-        for (int i = 0; i < request->ref_image_count && base_params.ref_images.size() < 10; ++i)
-        {
-            if (!request->ref_images[i] || !request->ref_images[i][0]) continue;
-            ncnn::Mat img;
-            if (!load_image_from_path(request->ref_images[i], img))
-            {
-                out_result->status_code = -2;
-                out_result->error_message = dup_cstr(std::string("failed to load ref_image: ") + request->ref_images[i]);
-                return -2;
-            }
-            base_params.ref_images.push_back(std::move(img));
-        }
+        base_params.precomputed_condition_data = request->precomputed_condition_data;
+        base_params.precomputed_condition_size = request->precomputed_condition_size;
+        base_params.precomputed_condition_key = has_precomputed_key ? request->precomputed_condition_key : "";
+        base_params.precomputed_condition_is_edit = request->precomputed_condition_is_edit != 0;
     }
-
-    // Load reference images from memory buffers
-    if (request->ref_image_buffers && request->ref_image_buffer_count > 0)
+    else
     {
-        for (int i = 0; i < request->ref_image_buffer_count && base_params.ref_images.size() < 10; ++i)
+        std::string ref_err;
+        if (!load_ref_images_from_request(request, base_params.ref_images, ref_err))
         {
-            const auto& bv = request->ref_image_buffers[i];
-            if (!bv.data || bv.size == 0) continue;
-            const std::string tmp = make_temp_path(sniff_image_ext(bv.data, bv.size));
-            ncnn::Mat img;
-            bool ok = write_file_bytes(tmp, bv.data, bv.size) && load_image_from_path(tmp, img);
-            std::remove(tmp.c_str());
-            if (!ok)
-            {
-                out_result->status_code = -2;
-                out_result->error_message = dup_cstr("failed to decode ref_image_buffer");
-                return -2;
-            }
-            base_params.ref_images.push_back(std::move(img));
+            out_result->status_code = -2;
+            out_result->error_message = dup_cstr(ref_err);
+            return -2;
         }
     }
 
@@ -287,6 +316,12 @@ QI_API int32_t qi_engine_generate(
     for (int b = 0; b < batch; ++b)
     {
         flux3::GenerateParams p = base_params;
+        if (b > 0 && has_precomputed_key)
+        {
+            // Item 0 already populated the in-memory condition cache under precomputed_condition_key
+            p.precomputed_condition_data = nullptr;
+            p.precomputed_condition_size = 0;
+        }
         p.seed = request->seed + static_cast<uint64_t>(b);
 
         ncnn::Mat out_rgb;
@@ -347,6 +382,23 @@ QI_API int32_t qi_engine_generate(
     out_result->timings.vae_decoder_ms = acc_timings.vae_decoder_ms;
     out_result->timings.total_ms = acc_timings.total_ms;
     out_result->status_code = 0;
+
+    if (has_precomputed)
+    {
+        char log_buf[256];
+        std::snprintf(
+            log_buf,
+            sizeof(log_buf),
+            "denoise precomputed=%s is_edit=%d batch=%d dit_ms=%.1f vae_dec_ms=%.1f total_ms=%.1f",
+            has_precomputed_blob ? "blob" : "cache",
+            base_params.precomputed_condition_is_edit ? 1 : 0,
+            batch,
+            acc_timings.transformer_ms,
+            acc_timings.vae_decoder_ms,
+            acc_timings.total_ms
+        );
+        emit_log(QI_LOG_INFO, "flux3", log_buf);
+    }
     return 0;
 }
 
@@ -366,6 +418,111 @@ QI_API void qi_result_free(qi_generate_result_t* result)
 QI_API void qi_generate_result_free(qi_generate_result_t* result)
 {
     qi_result_free(result);
+}
+
+QI_API int32_t qi_engine_encode_condition(
+    qi_engine_t* engine,
+    const qi_generate_request_t* request,
+    qi_encode_result_t* out_result
+)
+{
+    if (!out_result) return -1;
+    std::memset(out_result, 0, sizeof(*out_result));
+
+    if (!engine || !request || !request->prompt)
+    {
+        out_result->status_code = -1;
+        out_result->error_message = dup_cstr("invalid engine or request");
+        return -1;
+    }
+
+    std::lock_guard<std::mutex> lock(engine->mu);
+
+    flux3::GenerateParams params;
+    params.prompt = request->prompt;
+    params.width = request->width;
+    params.height = request->height;
+
+    std::string ref_err;
+    if (!load_ref_images_from_request(request, params.ref_images, ref_err))
+    {
+        out_result->status_code = -2;
+        out_result->error_message = dup_cstr(ref_err);
+        return -2;
+    }
+
+    const std::string cond_key =
+        (request->precomputed_condition_key && request->precomputed_condition_key[0])
+            ? std::string(request->precomputed_condition_key)
+            : std::string();
+
+    std::vector<uint8_t> blob;
+    bool is_edit = false;
+    bool cache_hit = false;
+    flux3::Timings t;
+    std::string err;
+    if (!engine->pipe.encode_condition(params, cond_key, blob, is_edit, cache_hit, t, err))
+    {
+        out_result->status_code = (err == "cancelled") ? 1 : -3;
+        out_result->error_message = dup_cstr(err);
+        return out_result->status_code;
+    }
+
+    uint8_t* raw = static_cast<uint8_t*>(std::malloc(blob.size()));
+    if (!raw)
+    {
+        out_result->status_code = -5;
+        out_result->error_message = dup_cstr("out of memory");
+        return -5;
+    }
+    std::memcpy(raw, blob.data(), blob.size());
+
+    out_result->status_code = 0;
+    out_result->condition_data = raw;
+    out_result->condition_size = blob.size();
+    out_result->condition_key = dup_cstr(cond_key);
+    out_result->is_edit = is_edit ? 1 : 0;
+    out_result->timings.vision_ms = 0.0;
+    out_result->timings.text_encoder_ms = t.text_encoder_ms;
+    out_result->timings.vae_encoder_ms = t.vae_encoder_ms;
+    out_result->timings.transformer_ms = 0.0;
+    out_result->timings.vae_decoder_ms = 0.0;
+    out_result->timings.total_ms = t.total_ms;
+
+    char log_buf[256];
+    std::snprintf(
+        log_buf,
+        sizeof(log_buf),
+        "encode_condition cache=%s is_edit=%d bytes=%zu te_ms=%.1f vae_enc_ms=%.1f total_ms=%.1f",
+        cache_hit ? "hit" : "miss",
+        is_edit ? 1 : 0,
+        blob.size(),
+        t.text_encoder_ms,
+        t.vae_encoder_ms,
+        t.total_ms
+    );
+    emit_log(QI_LOG_INFO, "flux3", log_buf);
+    return 0;
+}
+
+QI_API void qi_encode_result_free(qi_encode_result_t* result)
+{
+    if (!result) return;
+    if (result->error_message) std::free(result->error_message);
+    if (result->condition_data) std::free(result->condition_data);
+    if (result->condition_key) std::free(result->condition_key);
+    std::memset(result, 0, sizeof(*result));
+}
+
+QI_API int32_t qi_engine_has_condition(
+    qi_engine_t* engine,
+    const char* condition_key,
+    int32_t is_edit
+)
+{
+    if (!engine || !condition_key || !condition_key[0]) return 0;
+    std::lock_guard<std::mutex> lock(engine->mu);
+    return engine->pipe.has_condition(condition_key, is_edit != 0) ? 1 : 0;
 }
 
 } // extern "C"
